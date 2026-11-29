@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-15T22:11:04Z",
-  "commit": "386803accdd08ab02d7aba4a50ce384afa22dc92",
+  "generatedAt": "2026-11-29T15:27:20Z",
+  "commit": "67bfbbe684c2e0266556431eec8e8cf046524e8d",
   "bots": [
     {
       "name": "TestEcho",
@@ -29,6 +29,21 @@
       ],
       "addedAt": "2026-10-28",
       "status": "retired",
+      "teamMembers": []
+    },
+    {
+      "name": "Target",
+      "version": "1.0.0",
+      "platform": "JVM",
+      "path": "bots/java/Target",
+      "sourceHash": "sha256:200e9b0d5fd07c7655c54acb5a222d3a5117f27ccef6aa50cd26ac259bcbbaaa",
+      "owner": "flemming-n-larsen",
+      "authors": [
+        "Mathew Nelson",
+        "Flemming N. Larsen"
+      ],
+      "addedAt": "2026-09-15",
+      "status": "superseded",
       "teamMembers": []
     },
     {
@@ -215,16 +230,16 @@
     },
     {
       "name": "Target",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "platform": "JVM",
       "path": "bots/java/Target",
-      "sourceHash": "sha256:200e9b0d5fd07c7655c54acb5a222d3a5117f27ccef6aa50cd26ac259bcbbaaa",
+      "sourceHash": "sha256:31ec3116271cceb8538ec2ab6ba8f502b03016bddd3658a6ce401a553d9e596d",
       "owner": "flemming-n-larsen",
       "authors": [
         "Mathew Nelson",
         "Flemming N. Larsen"
       ],
-      "addedAt": "2026-09-15",
+      "addedAt": "2026-11-29",
       "status": "active",
       "teamMembers": []
     },

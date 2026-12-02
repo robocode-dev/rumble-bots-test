@@ -5,8 +5,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from moderation.assess import Verdict
+from moderation.recheck import recheck
 from moderation.recheck_manifest import build_manifest, git
+from scripts.validate_bot import tree_hash
 
 
 IMAGE = "ghcr.io/robocode-dev/rumble-client@sha256:" + "a" * 64
@@ -18,7 +22,7 @@ class RecheckManifestTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         git(self.root, "init", "-q")
-        for name in ("Alpha", "Bravo", "Pair"):
+        for name in ("Alpha", "Bravo", "Fire", "TrackFire", "Pair"):
             directory = self.root / "bots" / "java" / name
             directory.mkdir(parents=True)
             (directory / f"{name}.json").write_text("{}", encoding="utf-8")
@@ -81,3 +85,57 @@ class RecheckManifestTest(unittest.TestCase):
         revision = self.publish([*self.entries, self.bot("Missing", "active")], self.source)
         with self.assertRaisesRegex(ValueError, "missing from the catalog"):
             build_manifest(self.root, revision, IMAGE)
+
+    def checked_catalog(self) -> str:
+        entries = self.entries + [self.bot("Fire", "active"), self.bot("TrackFire", "active")]
+        for bot in entries:
+            if bot["status"] == "active":
+                bot["sourceHash"] = tree_hash(self.root / bot["path"])
+        return self.publish(entries, self.source)
+
+    def testRBC043_IntegrationPositive_individuals_run_with_the_pinned_image_and_team_status_is_explicit(self) -> None:
+        revision = self.checked_catalog()
+        (self.root / "bots/java/Alpha/Alpha.json").write_text("changed", encoding="utf-8")
+        observed = []
+
+        def fake_battle(directory: Path, name: str, version: str, *, image: str, reference_root: Path) -> Verdict:
+            self.assertEqual(image, IMAGE)
+            self.assertEqual(version, "1.0.0")
+            self.assertEqual((directory / f"{name}.json").read_text(encoding="utf-8"), "{}")
+            self.assertEqual((reference_root / "Fire/Fire.json").read_text(encoding="utf-8"), "{}")
+            self.assertNotEqual(directory, self.root / "bots/java" / name)
+            observed.append(name)
+            kinds = {"Alpha": "reject", "Bravo": "escalate"}
+            return Verdict(kinds.get(name, "clean"), "Private detail from the container")
+
+        with patch("moderation.recheck.run_battle", side_effect=fake_battle):
+            report = recheck(self.root, revision, IMAGE)
+
+        self.assertEqual(observed, ["Fire", "Alpha", "Bravo", "TrackFire"])
+        self.assertEqual(report["referenceOutcome"], "passed")
+        self.assertEqual({bot["name"]: bot["outcome"] for bot in report["results"]}, {
+            "Alpha": "battle_failed", "Bravo": "infrastructure_error", "Fire": "passed",
+            "Pair": "team_check_pending", "TrackFire": "passed",
+        })
+        self.assertNotIn("Private detail", json.dumps(report))
+
+    def testRBC043_IntegrationNegative_a_failed_control_does_not_assign_a_bot_failure(self) -> None:
+        revision = self.checked_catalog()
+        with patch("moderation.recheck.run_battle", return_value=Verdict("reject", "Control failed")) as battle:
+            report = recheck(self.root, revision, IMAGE, "Alpha 1.0.0")
+        battle.assert_called_once()
+        self.assertEqual(report["referenceOutcome"], "battle_failed")
+        self.assertEqual(report["results"][0]["outcome"], "reference_check_failed")
+
+    def testRBC043_IntegrationNegative_a_source_hash_mismatch_never_runs_the_unverified_bot(self) -> None:
+        self.checked_catalog()
+        self.entries[1]["sourceHash"] = "sha256:" + "f" * 64
+        references = [self.bot("Fire", "active"), self.bot("TrackFire", "active")]
+        for bot in references:
+            bot["sourceHash"] = tree_hash(self.root / bot["path"])
+        revision = self.publish(self.entries + references, self.source)
+        with patch("moderation.recheck.run_battle", return_value=Verdict("clean", "")) as battle:
+            report = recheck(self.root, revision, IMAGE, "Alpha 1.0.0")
+        battle.assert_called_once()
+        self.assertEqual(battle.call_args.args[1], "Fire")
+        self.assertEqual(report["results"][0]["outcome"], "source_hash_mismatch")

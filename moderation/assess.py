@@ -120,13 +120,16 @@ def check_launchers(platform: str, name: str, directory: Path) -> list[str]:
     return issues
 
 
-def run_battle(directory: Path, name: str, version: str) -> Verdict:
+def run_battle(
+    directory: Path, name: str, version: str, *,
+    image: str = IMAGE, reference_root: Path = ROOT / "bots" / "java",
+) -> Verdict:
     reference = "TrackFire" if name == "Fire" else "Fire"
     submitted = f"/submitted/{name}"
     reference_path = f"/reference/{reference}"
     mounts = [
         (directory, submitted),
-        (ROOT / "bots" / "java" / reference, reference_path),
+        (reference_root / reference, reference_path),
         (ROOT / "moderation" / "BattleSmoke.java", "/harness/BattleSmoke.java"),
     ]
     command = [
@@ -140,7 +143,7 @@ def run_battle(directory: Path, name: str, version: str) -> Verdict:
     ]
     for source, target in mounts:
         command.extend(["--mount", f"type=bind,src={source.resolve()},dst={target},readonly"])
-    command.extend([IMAGE, "--class-path", "/opt/rumble-client/lib/*", "/harness/BattleSmoke.java",
+    command.extend([image, "--class-path", "/opt/rumble-client/lib/*", "/harness/BattleSmoke.java",
                     submitted, reference_path, name, version])
     try:
         result = subprocess.run(command, text=True, capture_output=True, timeout=240, check=False)

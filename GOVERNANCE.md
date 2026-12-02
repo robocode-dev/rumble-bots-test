@@ -8,6 +8,8 @@ To retire bots from the Rumble, a moderator deletes their directories in a pull 
 
 Moderators resolve name-squatting, lost-account recovery, license complaints, and appeal requests case by case. A credible copyright complaint removes the bot from the working tree and disqualifies it pending resolution.
 
+To prepare a catalog-wide startup recheck, run `python -m moderation.recheck_manifest --catalog-commit COMMIT --image IMAGE` with the full Git SHA of the committed catalog and the Rumble client image pinned by digest. The JSON written to standard output lists the active versions and teams, their expected directory hashes, and the Git commit holding their sources. Both commits must be available locally. This command prepares the check without starting battles or updating catalog entries.
+
 ## Join the moderator team
 
 Volunteers start with the [public moderator request form](https://github.com/robocode-dev/rumble-bots/issues/new?template=moderator-volunteer.yml). They describe their Rumble experience, Bot API languages they can review, GitHub review experience, availability, and an example of their judgment. A working knowledge of at least one official language is enough when the volunteer seeks a second reviewer for unfamiliar code. Existing moderators check the applicant's ability to interpret source, validation and battle logs, apply bot ownership and license rules, protect privileged credentials from untrusted bot code, and explain a decision with evidence. They may ask for an example review without granting repository access.

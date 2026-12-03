@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,9 +45,16 @@ def outcome_of(verdict: Verdict) -> str:
     }[verdict.kind]
 
 
+def run_with_retry(battle: Callable[[], str]) -> list[str]:
+    first = battle()
+    if first == "battle_failed":
+        return [first, battle()]
+    return [first]
+
+
 def check_individuals(
     work: Path, selected_paths: set[str], entries: dict[str, dict[str, Any]],
-    intact: set[str], image: str, outcomes: dict[str, str],
+    intact: set[str], image: str, attempts: dict[str, list[str]],
 ) -> str:
     if not selected_paths:
         return "not_needed"
@@ -65,9 +73,9 @@ def check_individuals(
     reference = run(fire_path)
     if reference == "passed":
         if fire_path in selected_paths:
-            outcomes[fire_path] = reference
+            attempts[fire_path] = [reference]
         for path in sorted((selected_paths & intact) - {fire_path}):
-            outcomes[path] = run(path)
+            attempts[path] = run_with_retry(lambda: run(path))
     return reference
 
 
@@ -82,7 +90,7 @@ def reference_team(work: Path, name: str, member_paths: tuple[str, str], entries
 
 def check_teams(
     work: Path, rosters: dict[str, tuple[str, ...]], entries: dict[str, dict[str, Any]],
-    intact: set[str], image: str, outcomes: dict[str, str],
+    intact: set[str], image: str, outcomes: dict[str, str], attempts: dict[str, list[str]],
 ) -> str:
     ready = {}
     for path, members in rosters.items():
@@ -122,7 +130,7 @@ def check_teams(
             if team.directory.name == name:
                 name = "RumbleRecheckAlternate"
             opponent = reference_team(work, name, (available[0], available[1]), entries)
-            outcomes[path] = outcome_of(run_team_battle(team, opponent, image=image))
+            attempts[path] = run_with_retry(lambda: outcome_of(run_team_battle(team, opponent, image=image)))
     return reference
 
 
@@ -161,18 +169,21 @@ def recheck(root: Path, catalog_commit: str, image: str, bot_identity: str | Non
             extract_sources(root, manifest["sourceCommit"], paths, work)
         intact = {path for path in paths if tree_hash(work / path) == by_path[path]["sourceHash"]}
         outcomes = dict.fromkeys(selected_paths - intact, "source_hash_mismatch")
-        reference_outcome = check_individuals(work, individuals, by_path, intact, image, outcomes)
-        team_reference = check_teams(work, rosters, by_path, intact, image, outcomes)
+        attempts: dict[str, list[str]] = {}
+        reference_outcome = check_individuals(work, individuals, by_path, intact, image, attempts)
+        team_reference = check_teams(work, rosters, by_path, intact, image, outcomes, attempts)
 
-    results = [
-        {
+    results = []
+    for bot in selected:
+        path = bot["path"]
+        history = attempts.get(path, [])
+        results.append({
             "name": bot["name"],
             "version": bot["version"],
             "platform": bot["platform"],
-            "outcome": outcomes.get(bot["path"], "reference_check_failed"),
-        }
-        for bot in selected
-    ]
+            "outcome": history[-1] if history else outcomes.get(path, "reference_check_failed"),
+            "attempts": history,
+        })
     return manifest | {
         "referenceOutcome": reference_outcome, "teamReferenceOutcome": team_reference, "results": results,
     }

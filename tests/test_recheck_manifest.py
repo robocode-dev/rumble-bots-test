@@ -113,7 +113,7 @@ class RecheckManifestTest(unittest.TestCase):
         with patch("moderation.recheck.run_battle", side_effect=fake_battle):
             report = recheck(self.root, revision, IMAGE)
 
-        self.assertEqual(observed, ["Fire", "Alpha", "Bravo", "TrackFire"])
+        self.assertEqual(observed, ["Fire", "Alpha", "Alpha", "Bravo", "TrackFire"])
         self.assertEqual(report["referenceOutcome"], "passed")
         self.assertEqual({bot["name"]: bot["outcome"] for bot in report["results"]}, {
             "Alpha": "battle_failed", "Bravo": "infrastructure_error", "Fire": "passed",
@@ -198,3 +198,46 @@ class RecheckManifestTest(unittest.TestCase):
         battle.assert_called_once()
         self.assertEqual(report["teamReferenceOutcome"], "battle_failed")
         self.assertEqual(report["results"][0]["outcome"], "reference_check_failed")
+
+    def testRBC045_IntegrationPositive_a_failed_individual_battle_is_retried_at_most_once(self) -> None:
+        revision = self.checked_catalog()
+        for verdicts, expected in (
+            (["reject", "reject"], ["battle_failed", "battle_failed"]),
+            (["reject", "clean"], ["battle_failed", "passed"]),
+            (["clean"], ["passed"]),
+        ):
+            with self.subTest(verdicts=verdicts):
+                with patch("moderation.recheck.run_battle",
+                           side_effect=[Verdict(kind, "") for kind in ["clean", *verdicts]]) as battle:
+                    report = recheck(self.root, revision, IMAGE, "Alpha 1.0.0")
+                result, = report["results"]
+                self.assertEqual(result["attempts"], expected)
+                self.assertEqual(result["outcome"], expected[-1])
+                self.assertEqual(battle.call_count, len(expected) + 1)
+                self.assertTrue(all(call == battle.call_args_list[1] for call in battle.call_args_list[1:]))
+
+    def testRBC045_IntegrationNegative_an_infrastructure_error_never_confirms_a_bot_failure(self) -> None:
+        revision = self.checked_catalog()
+        for verdicts, expected in (
+            (["escalate"], ["infrastructure_error"]),
+            (["reject", "escalate"], ["battle_failed", "infrastructure_error"]),
+        ):
+            with self.subTest(verdicts=verdicts):
+                with patch("moderation.recheck.run_battle",
+                           side_effect=[Verdict(kind, "") for kind in ["clean", *verdicts]]) as battle:
+                    report = recheck(self.root, revision, IMAGE, "Alpha 1.0.0")
+                result, = report["results"]
+                self.assertEqual(result["attempts"], expected)
+                self.assertEqual(result["outcome"], "infrastructure_error")
+                self.assertEqual(battle.call_count, len(expected) + 1)
+
+    def testRBC045_IntegrationPositive_a_team_retry_keeps_the_same_roster_opponent_and_image(self) -> None:
+        revision = self.team_catalog()
+        with patch("moderation.recheck.run_team_battle",
+                   side_effect=[Verdict(kind, "") for kind in ["clean", "reject", "clean"]]) as battle:
+            report = recheck(self.root, revision, IMAGE, "Twins 1.0.0")
+        result, = report["results"]
+        self.assertEqual(result["attempts"], ["battle_failed", "passed"])
+        self.assertEqual(result["outcome"], "passed")
+        self.assertEqual(battle.call_count, 3)
+        self.assertEqual(battle.call_args_list[1], battle.call_args_list[2])

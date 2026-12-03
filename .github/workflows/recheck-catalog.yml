@@ -11,6 +11,10 @@ on:
         description: Previous accepted image digest, if known
         required: false
         type: string
+      test_python_alert:
+        description: Test the platform alert with a runner-local image that cannot start Python bots
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -48,9 +52,14 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
+          TEST_PYTHON_ALERT: ${{ inputs.test_python_alert }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$TEST_PYTHON_ALERT" == true && ( -n "$IMAGE_DIGEST" || -n "$PREVIOUS_IMAGE_DIGEST" ) ]]; then
+            echo 'Leave both digests blank when testing the Python platform alert.' >&2
+            exit 1
+          fi
           if [[ -n "$IMAGE_DIGEST" && ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ||
              [[ -n "$PREVIOUS_IMAGE_DIGEST" && ! "$PREVIOUS_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo 'Provide a complete SHA-256 digest for each image.' >&2
@@ -64,7 +73,18 @@ jobs:
             engine_commit=$(tr -d '[:space:]' < .recheck-client/TANK_ROYALE_COMMIT)
             [[ "$engine_commit" =~ ^[0-9a-f]{40}$ ]]
             docker build --tag rumble-recheck:local --build-arg "TANK_ROYALE_COMMIT=$engine_commit" .recheck-client
-            image=$(docker image inspect rumble-recheck:local --format '{{.Id}}')
+            local_tag=rumble-recheck:local
+            if [[ "$TEST_PYTHON_ALERT" == true ]]; then
+              local_tag=rumble-recheck:python-alert-test
+              docker build --tag "$local_tag" - <<'DOCKERFILE'
+          FROM rumble-recheck:local
+          USER root
+          RUN test -x /opt/rumble-python/bin/python && rm /opt/rumble-python/bin/python
+          USER 10001:10001
+          DOCKERFILE
+              echo 'Running the platform alert test with the Python launcher removed.'
+            fi
+            image=$(docker image inspect "$local_tag" --format '{{.Id}}')
             [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
             echo "Built $image with Tank Royale at $engine_commit."
           fi
@@ -79,6 +99,10 @@ jobs:
           jq -r '.results | group_by(.outcome)[] | "\(.[0].outcome): \(length)"' "$report"
           if python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$image" \
             --report "$report" "${previous[@]}" > /dev/null 2> "$diagnostic"; then
+            if [[ "$TEST_PYTHON_ALERT" == true ]]; then
+              echo 'The Python platform alert test unexpectedly produced a catalog candidate.' >&2
+              exit 1
+            fi
             if ! jq -e '.results | length > 0 and all(.[]; .outcome == "passed" or .outcome == "battle_failed")' "$report" > /dev/null; then
               echo 'The recheck left one or more entries without a completed battle verdict.' >&2
               exit 1
@@ -95,6 +119,12 @@ jobs:
                 ;;
             esac
             alert=$(jq -ce --arg code "$code" 'select(.code == $code)' "$diagnostic")
+            if [[ "$TEST_PYTHON_ALERT" == true ]] &&
+               ! jq -e '.code == "platform_failure_cluster" and (.platforms | keys == ["Python"])' <<< "$alert" > /dev/null; then
+              cat "$diagnostic" >&2
+              echo 'The platform alert test did not produce the expected Python-only alert.' >&2
+              exit 1
+            fi
             printf 'alert=%s\n' "$alert" >> "$GITHUB_OUTPUT"
           fi
       - name: Retain the completed recheck report
@@ -117,6 +147,7 @@ jobs:
         env:
           ALERT: ${{ needs.recheck.outputs.alert }}
           MAINTAINER: ${{ vars.RUMBLE_RECHECK_MAINTAINER || github.actor }}
+          TEST_PYTHON_ALERT: ${{ inputs.test_python_alert }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -146,6 +177,10 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
+          if [[ "$TEST_PYTHON_ALERT" == true ]]; then
+            title="[Test] $title"
+            details=$(printf 'This test used a runner-local image with the Python launcher removed.\n\n%s' "$details")
+          fi
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           body=$(printf 'The catalog recheck stopped before publishing a candidate.\n\nImage: `%s`\n\n%s\n\n[Workflow run](%s)\n' \
             "$image" "$details" "$run_url")

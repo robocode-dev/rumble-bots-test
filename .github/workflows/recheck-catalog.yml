@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       image_digest:
-        description: Rumble client image digest (sha256 followed by 64 hex digits)
-        required: true
+        description: Published image digest, or leave empty to build the pinned TwinDuel test image
+        required: false
         type: string
       previous_image_digest:
         description: Previous accepted image digest, if known
@@ -35,6 +35,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check out the client for a runner-local test image
+        if: inputs.image_digest == ''
+        uses: actions/checkout@v4
+        with:
+          repository: robocode-dev/rumble-client
+          ref: b5cf6a8b009b0736e4c9c3df47e503b7265460a4
+          path: .recheck-client
+          persist-credentials: false
       - name: Evaluate the pinned catalog and image
         id: evaluate
         env:
@@ -43,23 +51,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+          if [[ -n "$IMAGE_DIGEST" && ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ||
              [[ -n "$PREVIOUS_IMAGE_DIGEST" && ! "$PREVIOUS_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo 'Provide a complete SHA-256 digest for each image.' >&2
             exit 1
           fi
-          image="ghcr.io/robocode-dev/rumble-client@$IMAGE_DIGEST"
+          revision=$(git rev-parse HEAD)
+          if [[ -n "$IMAGE_DIGEST" ]]; then
+            image="ghcr.io/robocode-dev/rumble-client@$IMAGE_DIGEST"
+            docker pull "$image"
+          else
+            engine_commit=$(tr -d '[:space:]' < .recheck-client/TANK_ROYALE_COMMIT)
+            [[ "$engine_commit" =~ ^[0-9a-f]{40}$ ]]
+            docker build --tag rumble-recheck:local --build-arg "TANK_ROYALE_COMMIT=$engine_commit" .recheck-client
+            image=$(docker image inspect rumble-recheck:local --format '{{.Id}}')
+            [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "Built $image with Tank Royale at $engine_commit."
+          fi
           previous=()
           if [[ -n "$PREVIOUS_IMAGE_DIGEST" ]]; then
             previous=(--previous-image "ghcr.io/robocode-dev/rumble-client@$PREVIOUS_IMAGE_DIGEST")
           fi
-          revision=$(git rev-parse HEAD)
-          docker pull "$image"
           report="$RUNNER_TEMP/recheck-report.json"
           diagnostic="$RUNNER_TEMP/recheck-diagnostic.json"
           python -m moderation.recheck --catalog-commit "$revision" --image "$image" > "$report"
+          jq -r '.results | group_by(.outcome)[] | "\(.[0].outcome): \(length)"' "$report"
           if python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$image" \
             --report "$report" "${previous[@]}" > /dev/null 2> "$diagnostic"; then
+            if ! jq -e '.results | length > 0 and all(.[]; .outcome == "passed" or .outcome == "battle_failed")' "$report" > /dev/null; then
+              echo 'The recheck left one or more entries without a completed battle verdict.' >&2
+              exit 1
+            fi
             echo 'Catalog candidate verified.'
           else
             status=$?
@@ -88,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$MAINTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]
-          image=$(jq -er '.image | select(test("^ghcr\\.io/robocode-dev/rumble-client@sha256:[0-9a-f]{64}$"))' <<< "$ALERT")
+          image=$(jq -er '.image | select(test("^(ghcr\\.io/robocode-dev/rumble-client@)?sha256:[0-9a-f]{64}$"))' <<< "$ALERT")
           counts=$(jq -er '
             .platforms | to_entries[] |
             select(.key == "JVM" or .key == "Python" or .key == "C#" or .key == "TypeScript") |

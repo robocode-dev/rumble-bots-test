@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from moderation.recheck_catalog import catalog_candidate
+from moderation.recheck_catalog import PlatformFailureCluster, catalog_candidate
 from moderation.recheck_manifest import active_entries
 from scripts.validate_bot import Bot, INACTIVE_MEMBER, STARTUP_FAILURE, generated_catalog
 
@@ -105,3 +105,37 @@ class RecheckCatalogTest(unittest.TestCase):
             catalog_candidate(self.catalog, REVISION, IMAGE, partial)
         with self.assertRaisesRegex(ValueError, "contradictory"):
             catalog_candidate(self.catalog, REVISION, IMAGE, report(self.catalog, Left=["battle_failed"]))
+
+    def testRBC047_IntegrationPositive_a_new_or_unknown_image_with_half_a_platform_failing_is_blocked(self) -> None:
+        catalog = self.catalog | {"bots": [*self.catalog["bots"], bot("Third"), bot("Fourth")]}
+        before = json.dumps(catalog)
+        twice = ["battle_failed", "battle_failed"]
+        failures = report(catalog, Left=twice, Right=twice, Pair=twice)
+        for previous in (None, "sha256:" + "e" * 64):
+            with self.subTest(previous=previous), self.assertRaises(PlatformFailureCluster) as blocked:
+                catalog_candidate(catalog, REVISION, IMAGE, failures, previous_image=previous)
+            self.assertEqual(blocked.exception.platforms, {"JVM": {"confirmedFailures": 2, "activeIndividuals": 4}})
+            self.assertEqual(json.dumps(catalog), before)
+
+    def testRBC047_IntegrationNegative_teams_inactive_entries_and_infrastructure_do_not_count(self) -> None:
+        inactive = bot("Held", status="inactive") | {"inactiveReason": STARTUP_FAILURE}
+        catalog = self.catalog | {"bots": [*self.catalog["bots"], inactive]}
+        twice = ["battle_failed", "battle_failed"]
+        failures = report(catalog, Left=twice, Right=["battle_failed", "infrastructure_error"], Pair=twice, Held=twice)
+        candidate = catalog_candidate(catalog, REVISION, IMAGE, failures)
+        self.assertEqual([entry["name"] for entry in active_entries(candidate)], ["Right"])
+
+    def testRBC047_IntegrationNegative_same_image_or_less_than_half_does_not_block(self) -> None:
+        twice = ["battle_failed", "battle_failed"]
+        catalog = self.catalog | {"bots": [*self.catalog["bots"], bot("Third"), bot("Fourth"), bot("Fifth")]}
+        failures = report(catalog, Left=twice, Right=twice)
+        candidate = catalog_candidate(catalog, REVISION, IMAGE, failures, previous_image="sha256:" + "f" * 64)
+        self.assertEqual([entry["name"] for entry in active_entries(candidate)], ["Fifth", "Fourth", "Third"])
+
+        same_image = IMAGE.rsplit("@", 1)[-1]
+        candidate = catalog_candidate(
+            self.catalog, REVISION, IMAGE, report(self.catalog, Left=twice, Right=twice), previous_image=same_image,
+        )
+        self.assertEqual(active_entries(candidate), [])
+        with self.assertRaisesRegex(ValueError, "previous image must be pinned"):
+            catalog_candidate(self.catalog, REVISION, IMAGE, report(self.catalog), previous_image="latest")

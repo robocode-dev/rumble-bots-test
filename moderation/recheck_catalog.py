@@ -7,6 +7,7 @@ import argparse
 import json
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,15 @@ from scripts.validate_bot import STARTUP_FAILURE, is_current, project_availabili
 
 
 SKIPPED = {"reference_check_failed", "source_hash_mismatch", "team_member_unavailable", "team_roster_mismatch"}
+MIN_PLATFORM_FAILURES = 2
+
+
+class PlatformFailureCluster(ValueError):
+    """A rechecked image may have broken a platform."""
+
+    def __init__(self, platforms: dict[str, dict[str, int]]) -> None:
+        super().__init__("Review the image before changing the catalog. Multiple active bots on a platform failed startup.")
+        self.platforms = platforms
 
 
 def identity(entry: dict[str, Any]) -> tuple[str, str]:
@@ -61,9 +71,29 @@ def checked_outcomes(
 
 
 def catalog_candidate(
-    catalog: dict[str, Any], catalog_commit: str, image: str, report: dict[str, Any],
+    catalog: dict[str, Any], catalog_commit: str, image: str, report: dict[str, Any], *,
+    previous_image: str | None = None,
 ) -> dict[str, Any]:
     outcomes = checked_outcomes(catalog, catalog_commit, image, report)
+    if previous_image is not None and not IMAGE.fullmatch(previous_image):
+        raise ValueError("The previous image must be pinned by its SHA-256 digest.")
+    if previous_image is None or previous_image.rsplit("@", 1)[-1] != image.rsplit("@", 1)[-1]:
+        total: Counter[str] = Counter()
+        failed: Counter[str] = Counter()
+        for entry in catalog["bots"]:
+            if entry["status"] == "active" and not entry.get("teamMembers"):
+                platform = entry["platform"]
+                total[platform] += 1
+                if outcomes[identity(entry)] == "battle_failed":
+                    failed[platform] += 1
+        affected = {
+            platform: {"confirmedFailures": failed[platform], "activeIndividuals": total[platform]}
+            for platform in sorted(failed)
+            if failed[platform] >= MIN_PLATFORM_FAILURES and 2 * failed[platform] >= total[platform]
+        }
+        if affected:
+            raise PlatformFailureCluster(affected)
+
     entries = [dict(entry) for entry in catalog["bots"]]
     for entry in entries:
         if not is_current(entry):
@@ -92,6 +122,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog-commit", required=True, help="Expected current catalog commit")
     parser.add_argument("--image", required=True, help="Expected image pinned by digest")
+    parser.add_argument("--previous-image", help="Digest of the previously accepted image, if known")
     parser.add_argument("--report", type=Path, required=True, help="Complete report from the trusted recheck")
     args = parser.parse_args()
     try:
@@ -99,7 +130,13 @@ def main() -> int:
         report = json.loads(args.report.read_text(encoding="utf-8-sig"))
         if not isinstance(report, dict):
             raise ValueError("The recheck report must be a JSON object.")
-        candidate = catalog_candidate(original, args.catalog_commit, args.image, report)
+        candidate = catalog_candidate(original, args.catalog_commit, args.image, report, previous_image=args.previous_image)
+    except PlatformFailureCluster as error:
+        print(json.dumps({
+            "code": "platform_failure_cluster", "message": str(error), "image": args.image,
+            "previousImage": args.previous_image, "platforms": error.platforms,
+        }), file=sys.stderr)
+        return 3
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Catalog candidate refused: {error}", file=sys.stderr)
         return 1

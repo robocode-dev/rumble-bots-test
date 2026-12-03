@@ -15,6 +15,10 @@ on:
         description: Test the platform alert with a runner-local image that cannot start Python bots
         type: boolean
         default: false
+      publish_availability:
+        description: Publish startup holds and recoveries in the development catalog
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -31,6 +35,8 @@ jobs:
       contents: read
     outputs:
       alert: ${{ steps.evaluate.outputs.alert }}
+      publishable_image: ${{ steps.evaluate.outputs.publishable_image }}
+      report_artifact: ${{ steps.report.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,10 +58,21 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
+          ACCEPTED_IMAGE_DIGEST: ${{ vars.RUMBLE_RECHECK_ACCEPTED_IMAGE_DIGEST }}
           TEST_PYTHON_ALERT: ${{ inputs.test_python_alert }}
+          PUBLISH_AVAILABILITY: ${{ inputs.publish_availability }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$TEST_PYTHON_ALERT" == true && "$PUBLISH_AVAILABILITY" == true ]]; then
+            echo 'The Python platform alert test cannot publish availability changes.' >&2
+            exit 1
+          fi
+          if [[ "$PUBLISH_AVAILABILITY" == true && -n "$PREVIOUS_IMAGE_DIGEST" &&
+                "$PREVIOUS_IMAGE_DIGEST" != "$ACCEPTED_IMAGE_DIGEST" ]]; then
+            echo 'For publication, leave the previous digest blank or supply the configured accepted image digest.' >&2
+            exit 1
+          fi
           if [[ "$TEST_PYTHON_ALERT" == true && ( -n "$IMAGE_DIGEST" || -n "$PREVIOUS_IMAGE_DIGEST" ) ]]; then
             echo 'Leave both digests blank when testing the Python platform alert.' >&2
             exit 1
@@ -98,16 +115,15 @@ jobs:
           printf 'report_ready=true\n' >> "$GITHUB_OUTPUT"
           jq -r '.results | group_by(.outcome)[] | "\(.[0].outcome): \(length)"' "$report"
           if python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$image" \
-            --report "$report" "${previous[@]}" > /dev/null 2> "$diagnostic"; then
+            --report "$report" --for-publication "${previous[@]}" > /dev/null 2> "$diagnostic"; then
             if [[ "$TEST_PYTHON_ALERT" == true ]]; then
               echo 'The Python platform alert test unexpectedly produced a catalog candidate.' >&2
               exit 1
             fi
-            if ! jq -e '.results | length > 0 and all(.[]; .outcome == "passed" or .outcome == "battle_failed")' "$report" > /dev/null; then
-              echo 'The recheck left one or more entries without a completed battle verdict.' >&2
-              exit 1
-            fi
             echo 'Catalog candidate verified.'
+            if [[ "$PUBLISH_AVAILABILITY" == true ]]; then
+              printf 'publishable_image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+            fi
           else
             status=$?
             case "$status" in
@@ -132,12 +148,126 @@ jobs:
             printf 'alert=%s\n' "$alert" >> "$GITHUB_OUTPUT"
           fi
       - name: Retain the completed recheck report
+        id: report
         if: ${{ !cancelled() && steps.evaluate.outputs.report_ready == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: recheck-report-${{ github.run_attempt }}
           path: ${{ runner.temp }}/recheck-report.json
           if-no-files-found: error
+
+  publish:
+    if: ${{ inputs.publish_availability && !inputs.test_python_alert && needs.recheck.outputs.publishable_image != '' }}
+    needs: recheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.recheck.outputs.report_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/recheck-publication
+      - name: Recompute availability changes against the checked base
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.recheck.outputs.publishable_image }}
+          PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$revision" != "$GITHUB_SHA" || "$revision" != "$main" ]]; then
+            echo 'Main changed after the recheck. Run the workflow again against current main.' >&2
+            exit 1
+          fi
+          previous=()
+          if [[ -n "$PREVIOUS_IMAGE_DIGEST" ]]; then
+            previous=(--previous-image "ghcr.io/robocode-dev/rumble-client@$PREVIOUS_IMAGE_DIGEST")
+          fi
+          candidate="$RUNNER_TEMP/recheck-candidate.json"
+          python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$IMAGE" \
+            --report "$RUNNER_TEMP/recheck-publication/recheck-report.json" --for-publication "${previous[@]}" > "$candidate"
+          if jq -es 'length == 2 and .[0] == .[1]' bots/index.json "$candidate" > /dev/null; then
+            echo 'Availability is unchanged.'
+            exit 0
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" | jq -e '
+            any(.[];
+              .type == "required_status_checks" and
+              .parameters.strict_required_status_checks_policy == true and
+              any(.parameters.required_status_checks[]; .context == "bot-moderation"))
+          ' > /dev/null; then
+            echo 'Publication requires main to enforce an up-to-date branch for the bot-moderation check.' >&2
+            exit 1
+          fi
+          cp "$candidate" bots/index.json
+          printf 'changed=true\n' >> "$GITHUB_OUTPUT"
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        if: steps.prepare.outputs.changed == 'true'
+        id: moderator
+        with:
+          app-id: ${{ secrets.RUMBLE_MODERATOR_APP_ID }}
+          private-key: ${{ secrets.RUMBLE_MODERATOR_PRIVATE_KEY }}
+          owner: robocode-dev
+          repositories: ${{ github.event.repository.name }}
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        if: steps.prepare.outputs.changed == 'true'
+        id: publisher
+        with:
+          app-id: ${{ secrets.RUMBLE_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.RUMBLE_PUBLISHER_PRIVATE_KEY }}
+          owner: robocode-dev
+          repositories: ${{ github.event.repository.name }}
+      - name: Publish the verified availability update
+        if: steps.prepare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODERATOR_TOKEN: ${{ steps.moderator.outputs.token }}
+          PUBLISHER_TOKEN: ${{ steps.publisher.outputs.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main" != "$GITHUB_SHA" ]]; then
+            echo 'Main changed before publication. Run the workflow again against current main.' >&2
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- bots/index.json
+          git commit -m 'chore: publish checked Rumble availability'
+          head=$(git rev-parse HEAD)
+          branch="catalog/pr-recheck-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          auth=$(printf 'x-access-token:%s' "$MODERATOR_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "$head:refs/heads/$branch"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          number=$(GH_TOKEN="$PUBLISHER_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pulls" --jq .number \
+            -f title='chore: publish checked Rumble availability' -f head="$branch" -f base=main \
+            -f body="Generated availability update from [the catalog recheck]($run_url).")
+          [[ "$number" =~ ^[0-9]+$ ]]
+          reason=$(printf 'Availability recomputed from the complete recheck of %s.' "$GITHUB_SHA" | base64 -w0)
+          GH_TOKEN="$MODERATOR_TOKEN" python -m moderation.moderate --pr "$number" --sha "$head" \
+            --base-sha "$GITHUB_SHA" --kind catalog --reason-b64 "$reason" --run-url "$run_url"
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
+          if ! jq -e --arg head "$head" '.merged and .head.sha == $head' <<< "$pull" > /dev/null; then
+            echo "Catalog PR #$number was not merged. Rerun the recheck against current main." >&2
+            exit 1
+          fi
+          printf 'Published Rumble availability via PR #%s.\n' "$number"
 
   alert:
     if: ${{ !cancelled() && needs.recheck.outputs.alert != '' }}

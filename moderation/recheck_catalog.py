@@ -139,19 +139,33 @@ def catalog_candidate(
     return catalog | {"bots": project_availability(entries)}
 
 
+def publication_candidate(
+    catalog: dict[str, Any], catalog_commit: str, image: str, report: dict[str, Any], *,
+    previous_image: str | None = None,
+) -> dict[str, Any]:
+    candidate = catalog_candidate(catalog, catalog_commit, image, report, previous_image=previous_image)
+    if not report["results"] or any(
+        result["outcome"] not in ("passed", "battle_failed") for result in report["results"]
+    ):
+        raise ValueError("Catalog publication needs a completed battle verdict for every current entry.")
+    return candidate
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog-commit", required=True, help="Expected current catalog commit")
     parser.add_argument("--image", required=True, help="Expected image pinned by digest")
     parser.add_argument("--previous-image", help="Digest of the previously accepted image, if known")
     parser.add_argument("--report", type=Path, required=True, help="Complete report from the trusted recheck")
+    parser.add_argument("--for-publication", action="store_true", help="Require a battle verdict for every entry")
     args = parser.parse_args()
     try:
         original = read_catalog(ROOT, args.catalog_commit)
         report = json.loads(args.report.read_text(encoding="utf-8-sig"))
         if not isinstance(report, dict):
             raise ValueError("The recheck report must be a JSON object.")
-        candidate = catalog_candidate(original, args.catalog_commit, args.image, report, previous_image=args.previous_image)
+        prepare = publication_candidate if args.for_publication else catalog_candidate
+        candidate = prepare(original, args.catalog_commit, args.image, report, previous_image=args.previous_image)
     except PlatformFailureCluster as error:
         print(json.dumps({
             "code": "platform_failure_cluster", "message": str(error), "image": args.image,

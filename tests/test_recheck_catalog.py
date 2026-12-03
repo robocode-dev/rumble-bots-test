@@ -8,7 +8,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from moderation.recheck_catalog import PlatformFailureCluster, catalog_candidate, main
+from moderation.recheck_catalog import PlatformFailureCluster, catalog_candidate, main, publication_candidate
 from moderation.recheck_manifest import active_entries
 from scripts.validate_bot import Bot, INACTIVE_MEMBER, STARTUP_FAILURE, generated_catalog
 
@@ -49,6 +49,34 @@ class RecheckCatalogTest(unittest.TestCase):
                 bot("Retired", status="retired"), bot("Banned", status="disqualified"),
             ],
         }
+
+    def testRBC051_IntegrationPositive_publication_holds_and_restores_the_same_versions(self) -> None:
+        confirmed = ["battle_failed", "battle_failed"]
+        inactive = publication_candidate(self.catalog, REVISION, IMAGE, report(self.catalog, Left=confirmed))
+        left, right, pair, retired, banned = inactive["bots"]
+        active_left, active_right, active_pair, *history = self.catalog["bots"]
+        self.assertEqual(left, active_left | {"status": "inactive", "inactiveReason": STARTUP_FAILURE})
+        self.assertEqual(pair, active_pair | {"status": "inactive", "inactiveReason": INACTIVE_MEMBER})
+        self.assertEqual([right, retired, banned], [active_right, *history])
+        self.assertEqual(inactive["commit"], self.catalog["commit"])
+        self.assertEqual(publication_candidate(inactive, REVISION, IMAGE, report(inactive)), self.catalog)
+        self.assertEqual(publication_candidate(self.catalog, REVISION, IMAGE, report(self.catalog)), self.catalog)
+
+    def testRBC051_IntegrationNegative_incomplete_or_stale_reports_cannot_be_published(self) -> None:
+        incomplete = report(self.catalog, Left=["infrastructure_error"])
+        with self.assertRaisesRegex(ValueError, "completed battle verdict"):
+            publication_candidate(self.catalog, REVISION, IMAGE, incomplete)
+        stale = report(self.catalog) | {"catalogCommit": "d" * 40}
+        with self.assertRaisesRegex(ValueError, "pinned catalog"):
+            publication_candidate(self.catalog, REVISION, IMAGE, stale)
+        empty = self.catalog | {"bots": []}
+        with self.assertRaisesRegex(ValueError, "completed battle verdict"):
+            publication_candidate(empty, REVISION, IMAGE, report(empty))
+
+    def testRBC051_IntegrationNegative_a_platform_safeguard_prevents_publication(self) -> None:
+        twice = ["battle_failed", "battle_failed"]
+        with self.assertRaises(PlatformFailureCluster):
+            publication_candidate(self.catalog, REVISION, IMAGE, report(self.catalog, Left=twice, Right=twice))
 
     def testRBC046_IntegrationPositive_confirmed_failure_and_recovery_carry_availability_through_teams(self) -> None:
         twice = ["battle_failed", "battle_failed"]

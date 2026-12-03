@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from scripts.validate_bot import is_current
+
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -26,7 +28,7 @@ def git(root: Path, *args: str) -> str:
     )
 
 
-def active_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
+def active_entries(catalog: dict[str, Any], *, include_inactive: bool = False) -> list[dict[str, Any]]:
     entries = catalog.get("bots")
     if not isinstance(entries, list):
         raise ValueError("The catalog must list its bot entries.")
@@ -39,9 +41,9 @@ def active_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(entry, dict):
             raise ValueError("The catalog contains an invalid bot entry.")
         status = entry.get("status")
-        if status in INACTIVE:
+        if status in INACTIVE and not (include_inactive and is_current(entry)):
             continue
-        if status != "active" or any(
+        if not is_current(entry) or any(
             not isinstance(entry.get(field), str) or not entry[field].strip() for field in fields
         ):
             raise ValueError("The catalog contains an invalid active entry or unknown status.")
@@ -65,23 +67,30 @@ def active_entries(catalog: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(active, key=lambda entry: (entry["name"], entry["version"]))
 
 
-def build_manifest(root: Path, catalog_commit: str, image: str) -> dict[str, Any]:
+def read_catalog(root: Path, catalog_commit: str) -> dict[str, Any]:
     if not COMMIT.fullmatch(catalog_commit):
         raise ValueError("Provide the full Git commit of the published catalog.")
-    if not IMAGE.fullmatch(image):
-        raise ValueError("Provide the Rumble client image pinned by its SHA-256 digest.")
     if git(root, "cat-file", "-t", catalog_commit).strip() != "commit":
         raise ValueError("The catalog revision must be a Git commit.")
     catalog = json.loads(git(root, "show", f"{catalog_commit}:bots/index.json"))
     if not isinstance(catalog, dict) or type(catalog.get("schemaVersion")) is not int or catalog["schemaVersion"] != 1:
         raise ValueError("The catalog must use schema version 1.")
+    return catalog
+
+
+def build_manifest(
+    root: Path, catalog_commit: str, image: str, *, include_inactive: bool = False,
+) -> dict[str, Any]:
+    if not IMAGE.fullmatch(image):
+        raise ValueError("Provide the Rumble client image pinned by its SHA-256 digest.")
+    catalog = read_catalog(root, catalog_commit)
     source_commit = catalog.get("commit")
     if not isinstance(source_commit, str) or not COMMIT.fullmatch(source_commit):
         raise ValueError("The catalog has no complete source commit.")
     if git(root, "cat-file", "-t", source_commit).strip() != "commit":
         raise ValueError("The bot source revision must be a Git commit.")
 
-    bots = active_entries(catalog)
+    bots = active_entries(catalog, include_inactive=include_inactive)
     if bots:
         paths = {entry["path"] for entry in bots}
         objects = git(root, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", source_commit, "--", *sorted(paths))

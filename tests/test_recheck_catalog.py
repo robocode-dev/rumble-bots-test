@@ -1,0 +1,107 @@
+"""Fixture checks for reversible availability without catalog publication."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from moderation.recheck_catalog import catalog_candidate
+from moderation.recheck_manifest import active_entries
+from scripts.validate_bot import Bot, INACTIVE_MEMBER, STARTUP_FAILURE, generated_catalog
+
+
+REVISION = "a" * 40
+SOURCE = "b" * 40
+IMAGE = "ghcr.io/robocode-dev/rumble-client@sha256:" + "c" * 64
+HASH = "sha256:" + "d" * 64
+
+
+def bot(name: str, *, status: str = "active", members: tuple[str, ...] = ()) -> dict:
+    return {
+        "name": name, "version": "1.0.0", "platform": "JVM", "path": f"bots/java/{name}",
+        "sourceHash": HASH, "owner": "original-owner", "authors": ["Author"], "addedAt": "2026-01-01",
+        "status": status, "teamMembers": list(members),
+    }
+
+
+def report(catalog: dict, **overrides: list[str]) -> dict:
+    return {
+        "schemaVersion": 1, "catalogCommit": REVISION, "sourceCommit": SOURCE, "image": IMAGE,
+        "referenceOutcome": "passed", "teamReferenceOutcome": "passed",
+        "results": [
+            {"name": entry["name"], "version": entry["version"], "platform": entry["platform"],
+             "outcome": attempts[-1], "attempts": attempts}
+            for entry in active_entries(catalog, include_inactive=True)
+            for attempts in [overrides.get(entry["name"], ["passed"])]
+        ],
+    }
+
+
+class RecheckCatalogTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.catalog = {
+            "schemaVersion": 1, "commit": SOURCE, "generatedAt": "2026-01-01T00:00:00Z",
+            "bots": [
+                bot("Left"), bot("Right"), bot("Pair", members=("Left 1.0.0", "Right 1.0.0")),
+                bot("Retired", status="retired"), bot("Banned", status="disqualified"),
+            ],
+        }
+
+    def testRBC046_IntegrationPositive_confirmed_failure_and_recovery_carry_availability_through_teams(self) -> None:
+        twice = ["battle_failed", "battle_failed"]
+        inactive = catalog_candidate(self.catalog, REVISION, IMAGE, report(self.catalog, Left=twice, Pair=twice))
+        left, right, pair, retired, banned = inactive["bots"]
+        self.assertEqual((left["status"], left["inactiveReason"]), ("inactive", STARTUP_FAILURE))
+        self.assertEqual((pair["status"], pair["inactiveReason"]), ("inactive", INACTIVE_MEMBER))
+        self.assertEqual([entry["name"] for entry in active_entries(inactive)], ["Right"])
+        self.assertEqual([entry["name"] for entry in active_entries(inactive, include_inactive=True)],
+                         ["Left", "Pair", "Right"])
+        self.assertEqual([right, retired, banned], [self.catalog["bots"][i] for i in (1, 3, 4)])
+        self.assertEqual(left["owner"], "original-owner")
+        incomplete = catalog_candidate(inactive, REVISION, IMAGE, report(inactive, Pair=["infrastructure_error"]))
+        self.assertEqual(incomplete["bots"][0], self.catalog["bots"][0])
+        self.assertEqual(incomplete["bots"][2], pair)
+        recovered = catalog_candidate(incomplete, REVISION, IMAGE, report(incomplete))
+        self.assertEqual(recovered, self.catalog)
+
+    def testRBC046_IntegrationPositive_regeneration_keeps_the_hold_for_same_or_replacement_version(self) -> None:
+        inactive = catalog_candidate(self.catalog, REVISION, IMAGE,
+                                     report(self.catalog, Left=["battle_failed", "battle_failed"]))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "bots").mkdir()
+            (root / "bots/index.json").write_text(json.dumps(inactive), encoding="utf-8")
+            owners = {"owners": [{"ownerId": "original-owner", "accounts": ["original-owner"], "bots": ["Left"]}]}
+            (root / "bots/owners.json").write_text(json.dumps(owners), encoding="utf-8")
+            for version in ("1.0.0", "1.0.1"):
+                with self.subTest(version=version):
+                    source = Bot(root / "bots/java/Left", "java",
+                                 {"name": "Left", "version": version, "authors": ["Author"]}, HASH)
+                    regenerated, _ = generated_catalog([source], root, "publisher")
+                    current, = active_entries(regenerated, include_inactive=True)
+                    self.assertEqual((current["version"], current["owner"]), (version, "original-owner"))
+                    self.assertEqual(active_entries(regenerated), [])
+                    left = [entry for entry in regenerated["bots"] if entry["name"] == "Left"]
+                    self.assertEqual(len(left), 1 if version == "1.0.0" else 2)
+                    if version == "1.0.1":
+                        self.assertEqual(left[0]["status"], "superseded")
+                        regenerated["commit"] = SOURCE
+                        recovered = catalog_candidate(regenerated, REVISION, IMAGE, report(regenerated))
+                        self.assertEqual([entry["version"] for entry in active_entries(recovered)], ["1.0.1"])
+
+    def testRBC046_IntegrationNegative_infrastructure_errors_do_not_clear_a_direct_hold(self) -> None:
+        inactive = catalog_candidate(self.catalog, REVISION, IMAGE,
+                                     report(self.catalog, Left=["battle_failed", "battle_failed"]))
+        failed = report(inactive, Left=["battle_failed", "infrastructure_error"], Pair=["infrastructure_error"])
+        self.assertEqual(catalog_candidate(inactive, REVISION, IMAGE, failed), inactive)
+
+    def testRBC046_IntegrationNegative_incompatible_and_incomplete_verdicts_are_refused(self) -> None:
+        for field, value in (("catalogCommit", "f" * 40), ("sourceCommit", "f" * 40), ("image", "sha256:" + "f" * 64)):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "pinned"):
+                catalog_candidate(self.catalog, REVISION, IMAGE, report(self.catalog) | {field: value})
+        partial = report(self.catalog)
+        partial["results"].pop()
+        with self.assertRaisesRegex(ValueError, "every current"):
+            catalog_candidate(self.catalog, REVISION, IMAGE, partial)
+        with self.assertRaisesRegex(ValueError, "contradictory"):
+            catalog_candidate(self.catalog, REVISION, IMAGE, report(self.catalog, Left=["battle_failed"]))

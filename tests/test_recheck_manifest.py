@@ -241,3 +241,16 @@ class RecheckManifestTest(unittest.TestCase):
         self.assertEqual(result["outcome"], "passed")
         self.assertEqual(battle.call_count, 3)
         self.assertEqual(battle.call_args_list[1], battle.call_args_list[2])
+
+    def testRBC046_IntegrationPositive_an_inactive_current_version_can_be_rechecked(self) -> None:
+        initial = self.checked_catalog()
+        entries = json.loads(git(self.root, "show", f"{initial}:bots/index.json"))["bots"]
+        next(entry for entry in entries if entry["name"] == "Alpha").update(
+            status="inactive", inactiveReason="startup_failure",
+        )
+        revision = self.publish(entries, self.source)
+        with patch("moderation.recheck.run_battle", return_value=Verdict("clean", "")) as battle:
+            data = recheck(self.root, revision, IMAGE, "Alpha 1.0.0")
+        self.assertEqual(battle.call_count, 2)
+        result, = data["results"]
+        self.assertEqual(result["outcome"], "passed")

@@ -30,6 +30,8 @@ TYPESCRIPT_API = "@robocode.dev/tank-royale-bot-api"
 # The official API's NodeRuntimeAdapter requires its declared `ws` runtime peer.
 # Review this boundary against the published API manifest when its dependency set changes.
 TYPESCRIPT_RUNTIME_PEERS = {"ws"}
+STARTUP_FAILURE = "startup_failure"
+INACTIVE_MEMBER = "inactive_member"
 LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "9": "g", "@": "a", "$": "s", "!": "i", "|": "l"})
 
 
@@ -261,6 +263,35 @@ def smoke_bot(bot: Bot) -> None:
         raise ValidationError(f"{bot.directory}: source-run smoke check failed: {completed.stderr.strip() or completed.stdout.strip()}")
 
 
+def is_current(entry: dict[str, Any]) -> bool:
+    return entry.get("status") == "active" or (
+        entry.get("status") == "inactive" and entry.get("inactiveReason") in (STARTUP_FAILURE, INACTIVE_MEMBER)
+    )
+
+
+def project_availability(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    eligible_members = {
+        f"{entry['name']} {entry['version']}" for entry in entries
+        if is_current(entry) and not entry.get("teamMembers") and entry.get("inactiveReason") != STARTUP_FAILURE
+    }
+    result = []
+    for entry in entries:
+        if not is_current(entry):
+            result.append(entry)
+            continue
+        if entry.get("inactiveReason") == STARTUP_FAILURE:
+            result.append(entry | {"status": "inactive"})
+        elif entry.get("inactiveReason") == INACTIVE_MEMBER or any(
+            member not in eligible_members for member in entry.get("teamMembers", [])
+        ):
+            result.append(entry | {"status": "inactive", "inactiveReason": INACTIVE_MEMBER})
+        else:
+            active = entry | {"status": "active"}
+            active.pop("inactiveReason", None)
+            result.append(active)
+    return result
+
+
 def check_governance(bots: list[Bot], root: Path, owner: str) -> None:
     owners = read_json(root / "bots" / "owners.json") if (root / "bots" / "owners.json").exists() else {"owners": []}
     banned = read_json(root / "bots" / "banned.json")
@@ -269,7 +300,7 @@ def check_governance(bots: list[Bot], root: Path, owner: str) -> None:
     if owner in banned_accounts:
         raise ValidationError(f"owner `{owner}` is banned from submissions")
     catalog_entries = read_json(root / "bots" / "index.json").get("bots", []) if (root / "bots" / "index.json").exists() else []
-    catalog_by_name = {entry["name"]: entry for entry in catalog_entries if entry.get("status") == "active"}
+    catalog_by_name = {entry["name"]: entry for entry in catalog_entries if is_current(entry)}
     submitted_bots = [
         bot
         for bot in bots
@@ -335,10 +366,11 @@ def generated_catalog(bots: list[Bot], root: Path, owner: str, generated_at: dat
         ],
     }
     today = generated_at.date().isoformat()
+    previous_by_name = {entry["name"]: entry for entry in existing_catalog.get("bots", []) if is_current(entry)}
     history = []
     for entry in existing_catalog.get("bots", []):
         current = current_by_name.get(entry.get("name"))
-        if entry.get("status") != "active":
+        if not is_current(entry):
             history.append(entry)  # superseded, retired and disqualified entries stay as history
         elif current is None:
             history.append(entry | {"status": "retired"})  # the bot's directory was removed
@@ -346,10 +378,14 @@ def generated_catalog(bots: list[Bot], root: Path, owner: str, generated_at: dat
             history.append(entry | {"status": "superseded"})
     active = []
     for bot in sorted(bots, key=lambda item: item.name.casefold()):
-        previous = next((entry for entry in existing_catalog.get("bots", []) if entry.get("name") == bot.name and entry.get("version") == bot.config["version"] and entry.get("status") == "active"), None)
+        previous = previous_by_name.get(bot.name)
         team_members = list(bot.team_member_identities)
-        active.append({"name": bot.name, "version": bot.config["version"], "platform": bot.platform, "path": bot.directory.relative_to(root).as_posix(), "sourceHash": bot.source_hash, "owner": owner_by_bot.get(bot.name, owner), "authors": bot.config["authors"], "addedAt": previous.get("addedAt", today) if previous else today, "status": "active", "teamMembers": team_members})
-    catalog = {"schemaVersion": 1, "generatedAt": generated_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"), "commit": os.environ.get("GITHUB_SHA", "local"), "bots": history + active}
+        added_at = previous.get("addedAt", today) if previous and previous["version"] == bot.config["version"] else today
+        entry = {"name": bot.name, "version": bot.config["version"], "platform": bot.platform, "path": bot.directory.relative_to(root).as_posix(), "sourceHash": bot.source_hash, "owner": owner_by_bot.get(bot.name, owner), "authors": bot.config["authors"], "addedAt": added_at, "status": "active", "teamMembers": team_members}
+        if previous and previous.get("status") == "inactive":
+            entry.update(status="inactive", inactiveReason=previous["inactiveReason"])
+        active.append(entry)
+    catalog = {"schemaVersion": 1, "generatedAt": generated_at.replace(microsecond=0).isoformat().replace("+00:00", "Z"), "commit": os.environ.get("GITHUB_SHA", "local"), "bots": history + project_availability(active)}
     return catalog, owner_data
 
 

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Prepare a catalog candidate from a trusted, complete startup recheck report."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from moderation.recheck_manifest import COMMIT, IMAGE, ROOT, active_entries, read_catalog
+from scripts.validate_bot import STARTUP_FAILURE, is_current, project_availability
+
+
+SKIPPED = {"reference_check_failed", "source_hash_mismatch", "team_member_unavailable", "team_roster_mismatch"}
+
+
+def identity(entry: dict[str, Any]) -> tuple[str, str]:
+    return entry["name"], entry["version"]
+
+
+def checked_outcomes(
+    catalog: dict[str, Any], catalog_commit: str, image: str, report: dict[str, Any],
+) -> dict[tuple[str, str], str]:
+    if (type(report.get("schemaVersion")) is not int or report["schemaVersion"] != 1
+            or not COMMIT.fullmatch(catalog_commit) or report.get("catalogCommit") != catalog_commit
+            or not COMMIT.fullmatch(str(catalog.get("commit"))) or report.get("sourceCommit") != catalog["commit"]
+            or not IMAGE.fullmatch(image) or report.get("image") != image):
+        raise ValueError("The recheck report does not match the pinned catalog, source and image.")
+
+    expected = {identity(entry): entry for entry in active_entries(catalog, include_inactive=True)}
+    results = report.get("results")
+    if not isinstance(results, list):
+        raise ValueError("The recheck report must list its results.")
+    outcomes = {}
+    for result in results:
+        if not isinstance(result, dict) or not all(isinstance(result.get(key), str) for key in ("name", "version", "outcome")):
+            raise ValueError("The recheck report contains a malformed result.")
+        key = identity(result)
+        if key not in expected or key in outcomes or result.get("platform") != expected[key]["platform"]:
+            raise ValueError("The recheck report contains an unexpected or duplicate entry.")
+        outcome = result["outcome"]
+        attempts = result.get("attempts")
+        reference = report.get("teamReferenceOutcome" if expected[key]["teamMembers"] else "referenceOutcome")
+        if attempts != [] or outcome not in SKIPPED:
+            valid_attempts = (
+                outcome in ("passed", "infrastructure_error")
+                and attempts in ([outcome], ["battle_failed", outcome])
+                or outcome == "battle_failed" and attempts == ["battle_failed", "battle_failed"]
+            )
+            if not valid_attempts or reference != "passed":
+                raise ValueError("The recheck report contains a contradictory battle verdict.")
+        elif outcome == "reference_check_failed" and reference == "passed":
+            raise ValueError("The recheck report contradicts the reference result.")
+        outcomes[key] = outcome
+    if outcomes.keys() != expected.keys():
+        raise ValueError("The recheck report must cover every current bot and team.")
+    return outcomes
+
+
+def catalog_candidate(
+    catalog: dict[str, Any], catalog_commit: str, image: str, report: dict[str, Any],
+) -> dict[str, Any]:
+    outcomes = checked_outcomes(catalog, catalog_commit, image, report)
+    entries = [dict(entry) for entry in catalog["bots"]]
+    for entry in entries:
+        if not is_current(entry):
+            continue
+        outcome = outcomes[identity(entry)]
+        if outcome == "passed" and entry.get("status") == "inactive":
+            entry["status"] = "active"
+            entry.pop("inactiveReason")
+        elif outcome == "battle_failed" and not entry.get("teamMembers"):
+            entry.update(status="inactive", inactiveReason=STARTUP_FAILURE)
+
+    # A member's confirmed failure can explain a team's failure in the same run.
+    eligible_members = {
+        f"{entry['name']} {entry['version']}" for entry in entries
+        if entry.get("status") == "active" and not entry.get("teamMembers")
+    }
+    for entry in entries:
+        members = entry.get("teamMembers", [])
+        if (is_current(entry) and members and all(member in eligible_members for member in members)
+                and outcomes[identity(entry)] == "battle_failed"):
+            entry.update(status="inactive", inactiveReason=STARTUP_FAILURE)
+    return catalog | {"bots": project_availability(entries)}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--catalog-commit", required=True, help="Expected current catalog commit")
+    parser.add_argument("--image", required=True, help="Expected image pinned by digest")
+    parser.add_argument("--report", type=Path, required=True, help="Complete report from the trusted recheck")
+    args = parser.parse_args()
+    try:
+        original = read_catalog(ROOT, args.catalog_commit)
+        report = json.loads(args.report.read_text(encoding="utf-8-sig"))
+        if not isinstance(report, dict):
+            raise ValueError("The recheck report must be a JSON object.")
+        candidate = catalog_candidate(original, args.catalog_commit, args.image, report)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Catalog candidate refused: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(candidate, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

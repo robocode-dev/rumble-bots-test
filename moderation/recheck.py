@@ -135,13 +135,13 @@ def check_teams(
 
 
 def recheck(root: Path, catalog_commit: str, image: str, bot_identity: str | None = None) -> dict[str, Any]:
-    manifest = build_manifest(root, catalog_commit, image)
+    manifest = build_manifest(root, catalog_commit, image, include_inactive=True)
     entries = manifest.pop("bots")
     selected = [
         bot for bot in entries if bot_identity is None or f"{bot['name']} {bot['version']}" == bot_identity
     ]
     if bot_identity is not None and not selected:
-        raise ValueError("The requested bot version is not active in the pinned catalog.")
+        raise ValueError("The requested bot version is not eligible for rechecking in the pinned catalog.")
     by_path = {bot["path"]: bot for bot in entries}
     individual_identities = {
         f"{bot['name']} {bot['version']}": bot["path"] for bot in entries if not bot["teamMembers"]

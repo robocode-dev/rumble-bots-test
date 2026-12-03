@@ -120,9 +120,13 @@ jobs:
             esac
             alert=$(jq -ce --arg code "$code" 'select(.code == $code)' "$diagnostic")
             if [[ "$TEST_PYTHON_ALERT" == true ]] &&
-               ! jq -e '.code == "platform_failure_cluster" and (.platforms | keys == ["Python"])' <<< "$alert" > /dev/null; then
+               ! jq -e '
+                 .code == "platform_failure_cluster" and
+                 (.platforms | keys == ["Python"]) and
+                 (.platforms.Python | .confirmedFailures == 2 and .activeIndividuals == 2)
+               ' <<< "$alert" > /dev/null; then
               cat "$diagnostic" >&2
-              echo 'The platform alert test did not produce the expected Python-only alert.' >&2
+              echo 'Expected a platform alert for exactly two failures out of two active Python bots, with no other affected platform.' >&2
               exit 1
             fi
             printf 'alert=%s\n' "$alert" >> "$GITHUB_OUTPUT"

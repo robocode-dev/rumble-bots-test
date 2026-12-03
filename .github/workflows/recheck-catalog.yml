@@ -1,0 +1,157 @@
+name: Recheck development bot catalog
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_digest:
+        description: Published image digest, or leave empty to build the pinned TwinDuel test image
+        required: false
+        type: string
+      previous_image_digest:
+        description: Previous accepted image digest, if known
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: development-catalog-recheck
+  cancel-in-progress: false
+
+jobs:
+  recheck:
+    if: github.repository == 'robocode-dev/rumble-bots-test' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      alert: ${{ steps.evaluate.outputs.alert }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check out the client for a runner-local test image
+        if: inputs.image_digest == ''
+        uses: actions/checkout@v4
+        with:
+          repository: robocode-dev/rumble-client
+          ref: b5cf6a8b009b0736e4c9c3df47e503b7265460a4
+          path: .recheck-client
+          persist-credentials: false
+      - name: Evaluate the pinned catalog and image
+        id: evaluate
+        env:
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$IMAGE_DIGEST" && ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+             [[ -n "$PREVIOUS_IMAGE_DIGEST" && ! "$PREVIOUS_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo 'Provide a complete SHA-256 digest for each image.' >&2
+            exit 1
+          fi
+          revision=$(git rev-parse HEAD)
+          if [[ -n "$IMAGE_DIGEST" ]]; then
+            image="ghcr.io/robocode-dev/rumble-client@$IMAGE_DIGEST"
+            docker pull "$image"
+          else
+            engine_commit=$(tr -d '[:space:]' < .recheck-client/TANK_ROYALE_COMMIT)
+            [[ "$engine_commit" =~ ^[0-9a-f]{40}$ ]]
+            docker build --tag rumble-recheck:local --build-arg "TANK_ROYALE_COMMIT=$engine_commit" .recheck-client
+            image=$(docker image inspect rumble-recheck:local --format '{{.Id}}')
+            [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "Built $image with Tank Royale at $engine_commit."
+          fi
+          previous=()
+          if [[ -n "$PREVIOUS_IMAGE_DIGEST" ]]; then
+            previous=(--previous-image "ghcr.io/robocode-dev/rumble-client@$PREVIOUS_IMAGE_DIGEST")
+          fi
+          report="$RUNNER_TEMP/recheck-report.json"
+          diagnostic="$RUNNER_TEMP/recheck-diagnostic.json"
+          python -m moderation.recheck --catalog-commit "$revision" --image "$image" > "$report"
+          printf 'report_ready=true\n' >> "$GITHUB_OUTPUT"
+          jq -r '.results | group_by(.outcome)[] | "\(.[0].outcome): \(length)"' "$report"
+          if python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$image" \
+            --report "$report" "${previous[@]}" > /dev/null 2> "$diagnostic"; then
+            if ! jq -e '.results | length > 0 and all(.[]; .outcome == "passed" or .outcome == "battle_failed")' "$report" > /dev/null; then
+              echo 'The recheck left one or more entries without a completed battle verdict.' >&2
+              exit 1
+            fi
+            echo 'Catalog candidate verified.'
+          else
+            status=$?
+            case "$status" in
+              3) code=platform_failure_cluster ;;
+              4) code=reference_check_failed ;;
+              *)
+                cat "$diagnostic" >&2
+                exit "$status"
+                ;;
+            esac
+            alert=$(jq -ce --arg code "$code" 'select(.code == $code)' "$diagnostic")
+            printf 'alert=%s\n' "$alert" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Retain the completed recheck report
+        if: ${{ !cancelled() && steps.evaluate.outputs.report_ready == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: recheck-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recheck-report.json
+          if-no-files-found: error
+
+  alert:
+    if: ${{ !cancelled() && needs.recheck.outputs.alert != '' }}
+    needs: recheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Notify the development recheck operator
+        env:
+          ALERT: ${{ needs.recheck.outputs.alert }}
+          MAINTAINER: ${{ vars.RUMBLE_RECHECK_MAINTAINER || github.actor }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$MAINTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]
+          image=$(jq -er '.image | select(test("^(ghcr\\.io/robocode-dev/rumble-client@)?sha256:[0-9a-f]{64}$"))' <<< "$ALERT")
+          case "$(jq -er '.code' <<< "$ALERT")" in
+            platform_failure_cluster)
+              title='Rumble catalog recheck blocked by platform failures'
+              details=$(jq -er '
+                .platforms | to_entries[] |
+                select(.key == "JVM" or .key == "Python" or .key == "C#" or .key == "TypeScript") |
+                select([.value.confirmedFailures, .value.activeIndividuals] | all(type == "number" and floor == .)) |
+                select(.value.confirmedFailures >= 2 and .value.confirmedFailures <= .value.activeIndividuals) |
+                "- \(.key): \(.value.confirmedFailures) / \(.value.activeIndividuals) active individuals failed twice."
+              ' <<< "$ALERT")
+              ;;
+            reference_check_failed)
+              title='Rumble catalog recheck blocked by a failed reference check'
+              details=$(jq -er '
+                .checks | to_entries[] |
+                select(.key == "individual" or .key == "TwinDuel") |
+                select(.value == "reference_missing" or .value == "source_hash_mismatch" or
+                  .value == "battle_failed" or .value == "infrastructure_error") |
+                "- \(.key) reference check: \(.value)."
+              ' <<< "$ALERT")
+              ;;
+            *) exit 1 ;;
+          esac
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body=$(printf 'The catalog recheck stopped before publishing a candidate.\n\nImage: `%s`\n\n%s\n\n[Workflow run](%s)\n' \
+            "$image" "$details" "$run_url")
+          payload=$(jq -cn --arg title "$title" \
+            --arg body "$body" --arg maintainer "$MAINTAINER" \
+            '{title: $title, body: $body, assignees: [$maintainer]}')
+          issue_url=$(gh api --method POST "repos/$GITHUB_REPOSITORY/issues" --input - --jq .html_url <<< "$payload")
+          echo "::error::$title. Operator alert: $issue_url"
+          exit 1

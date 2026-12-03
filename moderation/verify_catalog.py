@@ -14,7 +14,7 @@ from pathlib import Path
 
 from moderation.assess import classify_paths
 from moderation.moderate import CONTEXT, GitHubError, api
-from scripts.validate_bot import PLATFORMS, ValidationError, bot_directories, read_json, resolve_teams, validate_bot
+from scripts.validate_bot import PLATFORMS, ValidationError, bot_directories, is_current, read_json, resolve_teams, validate_bot
 
 CATALOG_FILES = {"bots/index.json", "bots/owners.json"}
 APP_LOGIN = os.environ.get("RUMBLE_MODERATOR_LOGIN") or "tank-royale-rumble-moderator[bot]"
@@ -54,13 +54,13 @@ def removed_bot_directories(files: list[dict]) -> set[str]:
 
 def unpublished_bot_paths(root: Path) -> set[str]:
     catalog = read_json(root / "bots" / "index.json")
-    active = {entry["name"]: entry for entry in catalog["bots"] if entry["status"] == "active"}
+    published = {entry["name"]: entry for entry in catalog["bots"] if is_current(entry)}
     bots = resolve_teams([validate_bot(platform, directory, smoke=False)
                           for platform, directory in bot_directories(root)])
     return {
         bot.directory.relative_to(root).as_posix()
         for bot in bots
-        if (entry := active.get(bot.name)) is None
+        if (entry := published.get(bot.name)) is None
         or entry["version"] != bot.config["version"]
         or entry["sourceHash"] != bot.source_hash
     }

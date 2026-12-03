@@ -16,7 +16,16 @@ from scripts.validate_bot import STARTUP_FAILURE, is_current, project_availabili
 
 
 SKIPPED = {"reference_check_failed", "source_hash_mismatch", "team_member_unavailable", "team_roster_mismatch"}
+REFERENCE_FAILURES = ("reference_missing", "source_hash_mismatch", "battle_failed", "infrastructure_error")
 MIN_PLATFORM_FAILURES = 2
+
+
+class ReferenceCheckFailed(ValueError):
+    """A control battle did not establish that the image can run the checks."""
+
+    def __init__(self, checks: dict[str, str]) -> None:
+        super().__init__("The recheck could not verify its reference battles.")
+        self.checks = checks
 
 
 class PlatformFailureCluster(ValueError):
@@ -75,6 +84,18 @@ def catalog_candidate(
     previous_image: str | None = None,
 ) -> dict[str, Any]:
     outcomes = checked_outcomes(catalog, catalog_commit, image, report)
+    references = {
+        "individual": report.get("referenceOutcome"),
+        "TwinDuel": report.get("teamReferenceOutcome"),
+    }
+    if any(result not in ("passed", "not_needed", *REFERENCE_FAILURES) for result in references.values()):
+        raise ValueError("The recheck report contains an invalid reference outcome.")
+    failures = {name: result for name, result in references.items() if result in REFERENCE_FAILURES}
+    if failures:
+        raise ReferenceCheckFailed(failures)
+    if SKIPPED.intersection(outcomes.values()):
+        raise ValueError("The recheck report contains skipped entries and cannot produce a catalog candidate.")
+
     if previous_image is not None and not IMAGE.fullmatch(previous_image):
         raise ValueError("The previous image must be pinned by its SHA-256 digest.")
     if previous_image is None or previous_image.rsplit("@", 1)[-1] != image.rsplit("@", 1)[-1]:
@@ -137,6 +158,12 @@ def main() -> int:
             "previousImage": args.previous_image, "platforms": error.platforms,
         }), file=sys.stderr)
         return 3
+    except ReferenceCheckFailed as error:
+        print(json.dumps({
+            "code": "reference_check_failed", "message": str(error), "image": args.image,
+            "checks": error.checks,
+        }), file=sys.stderr)
+        return 4
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Catalog candidate refused: {error}", file=sys.stderr)
         return 1

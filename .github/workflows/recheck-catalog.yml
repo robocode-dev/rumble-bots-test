@@ -75,6 +75,7 @@ jobs:
           report="$RUNNER_TEMP/recheck-report.json"
           diagnostic="$RUNNER_TEMP/recheck-diagnostic.json"
           python -m moderation.recheck --catalog-commit "$revision" --image "$image" > "$report"
+          printf 'report_ready=true\n' >> "$GITHUB_OUTPUT"
           jq -r '.results | group_by(.outcome)[] | "\(.[0].outcome): \(length)"' "$report"
           if python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$image" \
             --report "$report" "${previous[@]}" > /dev/null 2> "$diagnostic"; then
@@ -85,16 +86,27 @@ jobs:
             echo 'Catalog candidate verified.'
           else
             status=$?
-            if [[ "$status" != 3 ]]; then
-              cat "$diagnostic" >&2
-              exit "$status"
-            fi
-            alert=$(jq -ce 'select(.code == "platform_failure_cluster")' "$diagnostic")
+            case "$status" in
+              3) code=platform_failure_cluster ;;
+              4) code=reference_check_failed ;;
+              *)
+                cat "$diagnostic" >&2
+                exit "$status"
+                ;;
+            esac
+            alert=$(jq -ce --arg code "$code" 'select(.code == $code)' "$diagnostic")
             printf 'alert=%s\n' "$alert" >> "$GITHUB_OUTPUT"
           fi
+      - name: Retain the completed recheck report
+        if: ${{ !cancelled() && steps.evaluate.outputs.report_ready == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: recheck-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recheck-report.json
+          if-no-files-found: error
 
   alert:
-    if: needs.recheck.outputs.alert != ''
+    if: ${{ !cancelled() && needs.recheck.outputs.alert != '' }}
     needs: recheck
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -111,19 +123,35 @@ jobs:
           set -euo pipefail
           [[ "$MAINTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]
           image=$(jq -er '.image | select(test("^(ghcr\\.io/robocode-dev/rumble-client@)?sha256:[0-9a-f]{64}$"))' <<< "$ALERT")
-          counts=$(jq -er '
-            .platforms | to_entries[] |
-            select(.key == "JVM" or .key == "Python" or .key == "C#" or .key == "TypeScript") |
-            select([.value.confirmedFailures, .value.activeIndividuals] | all(type == "number" and floor == .)) |
-            select(.value.confirmedFailures >= 2 and .value.confirmedFailures <= .value.activeIndividuals) |
-            "- \(.key): \(.value.confirmedFailures) / \(.value.activeIndividuals) active individuals failed twice."
-          ' <<< "$ALERT")
+          case "$(jq -er '.code' <<< "$ALERT")" in
+            platform_failure_cluster)
+              title='Rumble catalog recheck blocked by platform failures'
+              details=$(jq -er '
+                .platforms | to_entries[] |
+                select(.key == "JVM" or .key == "Python" or .key == "C#" or .key == "TypeScript") |
+                select([.value.confirmedFailures, .value.activeIndividuals] | all(type == "number" and floor == .)) |
+                select(.value.confirmedFailures >= 2 and .value.confirmedFailures <= .value.activeIndividuals) |
+                "- \(.key): \(.value.confirmedFailures) / \(.value.activeIndividuals) active individuals failed twice."
+              ' <<< "$ALERT")
+              ;;
+            reference_check_failed)
+              title='Rumble catalog recheck blocked by a failed reference check'
+              details=$(jq -er '
+                .checks | to_entries[] |
+                select(.key == "individual" or .key == "TwinDuel") |
+                select(.value == "reference_missing" or .value == "source_hash_mismatch" or
+                  .value == "battle_failed" or .value == "infrastructure_error") |
+                "- \(.key) reference check: \(.value)."
+              ' <<< "$ALERT")
+              ;;
+            *) exit 1 ;;
+          esac
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           body=$(printf 'The catalog recheck stopped before publishing a candidate.\n\nImage: `%s`\n\n%s\n\n[Workflow run](%s)\n' \
-            "$image" "$counts" "$run_url")
-          payload=$(jq -cn --arg title 'Rumble catalog recheck blocked by platform failures' \
+            "$image" "$details" "$run_url")
+          payload=$(jq -cn --arg title "$title" \
             --arg body "$body" --arg maintainer "$MAINTAINER" \
             '{title: $title, body: $body, assignees: [$maintainer]}')
           issue_url=$(gh api --method POST "repos/$GITHUB_REPOSITORY/issues" --input - --jq .html_url <<< "$payload")
-          echo "::error::Platform startup failures blocked the catalog recheck. Operator alert: $issue_url"
+          echo "::error::$title. Operator alert: $issue_url"
           exit 1

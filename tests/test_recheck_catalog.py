@@ -3,9 +3,12 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
-from moderation.recheck_catalog import PlatformFailureCluster, catalog_candidate
+from moderation.recheck_catalog import PlatformFailureCluster, catalog_candidate, main
 from moderation.recheck_manifest import active_entries
 from scripts.validate_bot import Bot, INACTIVE_MEMBER, STARTUP_FAILURE, generated_catalog
 
@@ -105,6 +108,41 @@ class RecheckCatalogTest(unittest.TestCase):
             catalog_candidate(self.catalog, REVISION, IMAGE, partial)
         with self.assertRaisesRegex(ValueError, "contradictory"):
             catalog_candidate(self.catalog, REVISION, IMAGE, report(self.catalog, Left=["battle_failed"]))
+
+    def testRBC046_IntegrationNegative_a_skipped_entry_blocks_the_candidate(self) -> None:
+        for outcome in ("source_hash_mismatch", "team_member_unavailable", "team_roster_mismatch"):
+            with self.subTest(outcome=outcome):
+                skipped = report(self.catalog, Left=["battle_failed", "battle_failed"])
+                pair = next(entry for entry in skipped["results"] if entry["name"] == "Pair")
+                pair.update(outcome=outcome, attempts=[])
+                with self.assertRaisesRegex(ValueError, "skipped entries"):
+                    catalog_candidate(self.catalog, REVISION, IMAGE, skipped)
+
+    def testRBC049_IntegrationPositive_failed_references_emit_an_alert_without_a_candidate(self) -> None:
+        for names, field, check, outcome in (
+            (("Left", "Right"), "referenceOutcome", "individual", "battle_failed"),
+            (("Pair",), "teamReferenceOutcome", "TwinDuel", "infrastructure_error"),
+        ):
+            with self.subTest(check=check):
+                failed = report(self.catalog)
+                failed[field] = outcome
+                for entry in failed["results"]:
+                    if entry["name"] in names:
+                        entry.update(outcome="reference_check_failed", attempts=[])
+                args = ["recheck_catalog", "--catalog-commit", REVISION, "--image", IMAGE, "--report", "report.json"]
+                stdout, stderr = StringIO(), StringIO()
+                with (
+                    patch("sys.argv", args),
+                    patch("moderation.recheck_catalog.read_catalog", return_value=self.catalog),
+                    patch.object(Path, "read_text", return_value=json.dumps(failed)),
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    self.assertEqual(main(), 4)
+                self.assertEqual(stdout.getvalue(), "")
+                alert = json.loads(stderr.getvalue())
+                self.assertEqual((alert["code"], alert["image"], alert["checks"]),
+                                 ("reference_check_failed", IMAGE, {check: outcome}))
 
     def testRBC047_IntegrationPositive_a_new_or_unknown_image_with_half_a_platform_failing_is_blocked(self) -> None:
         catalog = self.catalog | {"bots": [*self.catalog["bots"], bot("Third"), bot("Fourth")]}

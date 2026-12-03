@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from moderation.assess import Verdict
+from moderation.assess import SmokeTeam, Verdict
 from moderation.recheck import recheck
 from moderation.recheck_manifest import build_manifest, git
 from scripts.validate_bot import tree_hash
@@ -22,10 +22,12 @@ class RecheckManifestTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         git(self.root, "init", "-q")
-        for name in ("Alpha", "Bravo", "Fire", "TrackFire", "Pair"):
+        teams = {"Pair": ["Alpha 1.0.0", "Bravo 1.0.0"], "Twins": ["Fire 1.0.0", "Fire 1.0.0"]}
+        for name in ("Alpha", "Bravo", "Fire", "TrackFire", "Crazy", "Walls", *teams):
             directory = self.root / "bots" / "java" / name
             directory.mkdir(parents=True)
-            (directory / f"{name}.json").write_text("{}", encoding="utf-8")
+            definition = {"teamMembers": teams[name]} if name in teams else {}
+            (directory / f"{name}.json").write_text(json.dumps(definition), encoding="utf-8")
         self.source = self.commit("Add bot sources")
         self.entries = [
             self.bot("Pair", "active", ("Alpha 1.0.0", "Bravo 1.0.0")),
@@ -115,7 +117,7 @@ class RecheckManifestTest(unittest.TestCase):
         self.assertEqual(report["referenceOutcome"], "passed")
         self.assertEqual({bot["name"]: bot["outcome"] for bot in report["results"]}, {
             "Alpha": "battle_failed", "Bravo": "infrastructure_error", "Fire": "passed",
-            "Pair": "team_check_pending", "TrackFire": "passed",
+            "Pair": "reference_check_failed", "TrackFire": "passed",
         })
         self.assertNotIn("Private detail", json.dumps(report))
 
@@ -139,3 +141,60 @@ class RecheckManifestTest(unittest.TestCase):
         battle.assert_called_once()
         self.assertEqual(battle.call_args.args[1], "Fire")
         self.assertEqual(report["results"][0]["outcome"], "source_hash_mismatch")
+
+    def team_catalog(self, member_version: str = "1.0.0") -> str:
+        entries = [
+            self.bot(name, "active") for name in ("Fire", "TrackFire", "Crazy", "Walls")
+        ] + [self.bot("Twins", "active", (f"Fire {member_version}", f"Fire {member_version}"))]
+        for bot in entries:
+            bot["sourceHash"] = tree_hash(self.root / bot["path"])
+        return self.publish(entries, self.source)
+
+    def testRBC044_IntegrationPositive_twins_keep_both_members_and_face_a_disjoint_team(self) -> None:
+        revision = self.team_catalog()
+        observed = []
+
+        def fake_team(team: SmokeTeam, opponent: SmokeTeam, *, image: str) -> Verdict:
+            self.assertEqual(image, IMAGE)
+            self.assertTrue(set(team.members).isdisjoint(opponent.members))
+            self.assertEqual(len(team.members), 2)
+            self.assertEqual(len(opponent.members), 2)
+            if team.directory.name == "Twins":
+                self.assertEqual(team.members[0], team.members[1])
+                self.assertEqual(team.members[0].name, "Fire")
+                self.assertEqual(len(team.mounts("/submitted")), 2)
+                definition = json.loads((team.directory / "Twins.json").read_text(encoding="utf-8"))
+                self.assertEqual(definition["teamMembers"], ["Fire 1.0.0", "Fire 1.0.0"])
+            observed.append(team.directory.name)
+            return Verdict("clean", "")
+
+        with patch("moderation.recheck.run_team_battle", side_effect=fake_team):
+            report = recheck(self.root, revision, IMAGE, "Twins 1.0.0")
+
+        self.assertEqual(observed, ["RumbleRecheckControlA", "Twins"])
+        self.assertEqual(report["referenceOutcome"], "not_needed")
+        self.assertEqual(report["teamReferenceOutcome"], "passed")
+        self.assertEqual(report["results"][0]["outcome"], "passed")
+
+    def testRBC044_IntegrationNegative_an_unavailable_member_version_never_starts_the_team(self) -> None:
+        revision = self.team_catalog(member_version="2.0.0")
+        with patch("moderation.recheck.run_team_battle") as battle:
+            report = recheck(self.root, revision, IMAGE, "Twins 1.0.0")
+        battle.assert_not_called()
+        self.assertEqual(report["results"][0]["outcome"], "team_member_unavailable")
+
+    def testRBC044_IntegrationNegative_a_mismatched_member_hash_never_starts_the_team(self) -> None:
+        (self.root / "bots/java/Fire/Fire.json").write_text('{"changed": true}', encoding="utf-8")
+        revision = self.team_catalog()
+        with patch("moderation.recheck.run_team_battle") as battle:
+            report = recheck(self.root, revision, IMAGE, "Twins 1.0.0")
+        battle.assert_not_called()
+        self.assertEqual(report["results"][0]["outcome"], "source_hash_mismatch")
+
+    def testRBC044_IntegrationNegative_a_failed_twinduel_control_blocks_the_team_verdict(self) -> None:
+        revision = self.team_catalog()
+        with patch("moderation.recheck.run_team_battle", return_value=Verdict("reject", "")) as battle:
+            report = recheck(self.root, revision, IMAGE, "Twins 1.0.0")
+        battle.assert_called_once()
+        self.assertEqual(report["teamReferenceOutcome"], "battle_failed")
+        self.assertEqual(report["results"][0]["outcome"], "reference_check_failed")

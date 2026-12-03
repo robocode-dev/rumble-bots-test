@@ -130,8 +130,36 @@ def run_battle(
     mounts = [
         (directory, submitted),
         (reference_root / reference, reference_path),
-        (ROOT / "moderation" / "BattleSmoke.java", "/harness/BattleSmoke.java"),
     ]
+    return run_smoke(mounts, [submitted, reference_path, name, version], image, name, version, reference)
+
+
+@dataclass(frozen=True)
+class SmokeTeam:
+    directory: Path
+    version: str
+    members: tuple[Path, ...]
+
+    def mounts(self, root: str) -> list[tuple[Path, str]]:
+        return [(directory, f"{root}/{directory.name}")
+                for directory in (self.directory, *dict.fromkeys(self.members))]
+
+
+def run_team_battle(team: SmokeTeam, reference: SmokeTeam, *, image: str) -> Verdict:
+    submitted = f"/submitted/{team.directory.name}"
+    reference_path = f"/reference/{reference.directory.name}"
+    name = team.directory.name
+    return run_smoke(
+        team.mounts("/submitted") + reference.mounts("/reference"),
+        [submitted, reference_path, name, team.version, "twinduel"],
+        image, name, team.version, reference.directory.name,
+    )
+
+
+def run_smoke(
+    mounts: list[tuple[Path, str]], battle_args: list[str], image: str,
+    name: str, version: str, reference: str,
+) -> Verdict:
     command = [
         "docker", "run", "--rm", "--pull=never", "--read-only", "--user", "10001:10001",
         "--cpus=2", "--memory=2g", "--pids-limit=512", "--cap-drop=ALL",
@@ -141,10 +169,11 @@ def run_battle(
         "--env", "JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2",
         "--env", "npm_config_ignore_scripts=true", "--entrypoint", "java",
     ]
-    for source, target in mounts:
+    harness = (ROOT / "moderation" / "BattleSmoke.java", "/harness/BattleSmoke.java")
+    for source, target in (*mounts, harness):
         command.extend(["--mount", f"type=bind,src={source.resolve()},dst={target},readonly"])
     command.extend([image, "--class-path", "/opt/rumble-client/lib/*", "/harness/BattleSmoke.java",
-                    submitted, reference_path, name, version])
+                    *battle_args])
     try:
         result = subprocess.run(command, text=True, capture_output=True, timeout=240, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:

@@ -15,7 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = re.compile(r"[0-9a-f]{40}")
 SOURCE_HASH = re.compile(r"sha256:[0-9a-f]{64}")
-IMAGE = re.compile(r"ghcr\.io/robocode-dev/rumble-client@sha256:[0-9a-f]{64}")
+IMAGE = re.compile(r"(?:ghcr\.io/robocode-dev/rumble-client@)?sha256:[0-9a-f]{64}")
 BOT_DIRECTORY = re.compile(r"bots/(?:java|csharp|python|typescript)/[^/\\\x00-\x1f]+")
 INACTIVE = ("retired", "superseded", "disqualified", "inactive")
 

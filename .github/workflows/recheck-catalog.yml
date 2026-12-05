@@ -93,12 +93,14 @@ jobs:
             exit 1
           fi
           revision=$(git rev-parse HEAD)
+          report_options=(--image-details)
           if [[ -n "$IMAGE_DIGEST" ]]; then
             image="ghcr.io/robocode-dev/rumble-client@$IMAGE_DIGEST"
             docker pull "$image"
           else
             engine_commit=$(tr -d '[:space:]' < .recheck-client/TANK_ROYALE_COMMIT)
             [[ "$engine_commit" =~ ^[0-9a-f]{40}$ ]]
+            report_options+=(--client-revision "$(git -C .recheck-client rev-parse HEAD)")
             docker build --tag rumble-recheck:local --build-arg "TANK_ROYALE_COMMIT=$engine_commit" .recheck-client
             local_tag=rumble-recheck:local
             if [[ "$TEST_PYTHON_ALERT" == true ]]; then
@@ -133,7 +135,10 @@ jobs:
           fi
           report="$RUNNER_TEMP/recheck-report.json"
           diagnostic="$RUNNER_TEMP/recheck-diagnostic.json"
-          python -m moderation.recheck --catalog-commit "$revision" --image "$image" > "$report"
+          if [[ "$TEST_ORBIT_HOLD" == true || "$TEST_PYTHON_ALERT" == true ]]; then
+            report_options+=(--test-run)
+          fi
+          python -m moderation.recheck --catalog-commit "$revision" --image "$image" "${report_options[@]}" > "$report"
           printf 'report_ready=true\n' >> "$GITHUB_OUTPUT"
           jq -r '.results | group_by(.outcome)[] | "\(.[0].outcome): \(length)"' "$report"
           if python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$image" \
@@ -314,6 +319,41 @@ jobs:
             exit 1
           fi
           printf 'Published Rumble availability via PR #%s.\n' "$number"
+
+  notify_owners:
+    if: ${{ inputs.publish_availability && !inputs.test_orbit_hold && !inputs.test_python_alert && needs.publish.result == 'success' }}
+    needs: [recheck, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.recheck.outputs.report_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/recheck-notices
+      - name: Notify owners of published startup holds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.recheck.outputs.report_artifact }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          published="$RUNNER_TEMP/published-catalog.json"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/bots/index.json?ref=main" > "$published"
+          python -m moderation.notify_startup --catalog "$published" \
+            --report "$RUNNER_TEMP/recheck-notices/recheck-report.json" --artifact "$ARTIFACT_ID"
 
   alert:
     if: ${{ !cancelled() && needs.recheck.outputs.alert != '' }}

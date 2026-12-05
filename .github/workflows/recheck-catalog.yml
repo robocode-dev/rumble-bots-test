@@ -1,8 +1,14 @@
 name: Recheck development bot catalog
 
 on:
+  schedule:
+    - cron: '23 3 1 * *'
   workflow_dispatch:
     inputs:
+      published_image:
+        description: Recheck a newly published client image and publish changes only while it is current
+        type: boolean
+        default: false
       image_digest:
         description: Published image digest, or leave empty to build the pinned TwinDuel test image
         required: false
@@ -31,7 +37,10 @@ permissions: {}
 
 concurrency:
   group: development-catalog-recheck
-  cancel-in-progress: false
+  queue: max
+
+env:
+  AUTOMATIC_RECHECK: ${{ github.event_name == 'schedule' || inputs.published_image }}
 
 jobs:
   recheck:
@@ -42,18 +51,60 @@ jobs:
       contents: read
     outputs:
       alert: ${{ steps.evaluate.outputs.alert }}
+      catalog_commit: ${{ steps.evaluate.outputs.catalog_commit }}
+      previous_image_digest: ${{ steps.image.outputs.previous_digest }}
       publishable_image: ${{ steps.evaluate.outputs.publishable_image }}
       report_artifact: ${{ steps.report.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.AUTOMATIC_RECHECK == 'true' && 'refs/heads/main' || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Select the immutable client image
+        id: image
+        env:
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
+          ACCEPTED_IMAGE_DIGEST: ${{ vars.RUMBLE_RECHECK_ACCEPTED_IMAGE_DIGEST }}
+          PUBLISH_AVAILABILITY: ${{ inputs.publish_availability }}
+          TEST_PYTHON_ALERT: ${{ inputs.test_python_alert }}
+          TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
+          TEST_OWNER_NOTICE: ${{ inputs.test_owner_notice }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$AUTOMATIC_RECHECK" == true ]]; then
+            if [[ "$TEST_PYTHON_ALERT" == true || "$TEST_ORBIT_HOLD" == true ||
+                  -n "$TEST_OWNER_NOTICE" || -n "$PREVIOUS_IMAGE_DIGEST" ]]; then
+              echo 'Automatic rechecks cannot use manual test options or a caller-supplied previous digest.' >&2
+              exit 1
+            fi
+            if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+              IMAGE_DIGEST=$(docker buildx imagetools inspect ghcr.io/robocode-dev/rumble-client:latest --format '{{.Manifest.Digest}}')
+            fi
+            if [[ -z "$IMAGE_DIGEST" ]]; then
+              echo 'An automatic recheck requires a published image digest.' >&2
+              exit 1
+            fi
+            PREVIOUS_IMAGE_DIGEST=$ACCEPTED_IMAGE_DIGEST
+          elif [[ "$PUBLISH_AVAILABILITY" == true && -n "$PREVIOUS_IMAGE_DIGEST" &&
+                  "$PREVIOUS_IMAGE_DIGEST" != "$ACCEPTED_IMAGE_DIGEST" ]]; then
+            echo 'For publication, leave the previous digest blank or supply the configured accepted image digest.' >&2
+            exit 1
+          fi
+          for digest in "$IMAGE_DIGEST" "$PREVIOUS_IMAGE_DIGEST"; do
+            if [[ -n "$digest" && ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo 'Provide a complete SHA-256 digest for each image.' >&2
+              exit 1
+            fi
+          done
+          printf 'digest=%s\nprevious_digest=%s\n' "$IMAGE_DIGEST" "$PREVIOUS_IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
       - name: Check out the client for a runner-local test image
-        if: inputs.image_digest == ''
+        if: steps.image.outputs.digest == ''
         uses: actions/checkout@v4
         with:
           repository: robocode-dev/rumble-client
@@ -63,9 +114,8 @@ jobs:
       - name: Evaluate the pinned catalog and image
         id: evaluate
         env:
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
-          PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
-          ACCEPTED_IMAGE_DIGEST: ${{ vars.RUMBLE_RECHECK_ACCEPTED_IMAGE_DIGEST }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          PREVIOUS_IMAGE_DIGEST: ${{ steps.image.outputs.previous_digest }}
           TEST_PYTHON_ALERT: ${{ inputs.test_python_alert }}
           PUBLISH_AVAILABILITY: ${{ inputs.publish_availability }}
           TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
@@ -92,21 +142,12 @@ jobs:
             echo 'The Python platform alert test cannot publish availability changes.' >&2
             exit 1
           fi
-          if [[ "$PUBLISH_AVAILABILITY" == true && -n "$PREVIOUS_IMAGE_DIGEST" &&
-                "$PREVIOUS_IMAGE_DIGEST" != "$ACCEPTED_IMAGE_DIGEST" ]]; then
-            echo 'For publication, leave the previous digest blank or supply the configured accepted image digest.' >&2
-            exit 1
-          fi
           if [[ "$TEST_PYTHON_ALERT" == true && ( -n "$IMAGE_DIGEST" || -n "$PREVIOUS_IMAGE_DIGEST" ) ]]; then
             echo 'Leave both digests blank when testing the Python platform alert.' >&2
             exit 1
           fi
-          if [[ -n "$IMAGE_DIGEST" && ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ||
-             [[ -n "$PREVIOUS_IMAGE_DIGEST" && ! "$PREVIOUS_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo 'Provide a complete SHA-256 digest for each image.' >&2
-            exit 1
-          fi
           revision=$(git rev-parse HEAD)
+          printf 'catalog_commit=%s\n' "$revision" >> "$GITHUB_OUTPUT"
           report_options=(--image-details)
           if [[ -n "$IMAGE_DIGEST" ]]; then
             image="ghcr.io/robocode-dev/rumble-client@$IMAGE_DIGEST"
@@ -162,7 +203,7 @@ jobs:
               exit 1
             fi
             echo 'Catalog candidate verified.'
-            if [[ "$PUBLISH_AVAILABILITY" == true ]]; then
+            if [[ "$PUBLISH_AVAILABILITY" == true || "$AUTOMATIC_RECHECK" == true ]]; then
               printf 'publishable_image=%s\n' "$image" >> "$GITHUB_OUTPUT"
             fi
           else
@@ -202,17 +243,19 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: ${{ inputs.publish_availability && !inputs.test_python_alert && needs.recheck.outputs.publishable_image != '' }}
+    if: needs.recheck.outputs.publishable_image != ''
     needs: recheck
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
+    outputs:
+      notice_ready: ${{ steps.prepare.outputs.unchanged == 'true' || steps.publish.outputs.published == 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.recheck.outputs.catalog_commit }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -228,7 +271,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ needs.recheck.outputs.publishable_image }}
-          PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
+          CATALOG_COMMIT: ${{ needs.recheck.outputs.catalog_commit }}
+          PREVIOUS_IMAGE_DIGEST: ${{ needs.recheck.outputs.previous_image_digest }}
           TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
           TEST_OWNER_NOTICE: ${{ inputs.test_owner_notice }}
         shell: bash
@@ -236,9 +280,17 @@ jobs:
           set -euo pipefail
           revision=$(git rev-parse HEAD)
           main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          if [[ "$revision" != "$GITHUB_SHA" || "$revision" != "$main" ]]; then
-            echo 'Main changed after the recheck. Run the workflow again against current main.' >&2
+          if [[ "$revision" != "$CATALOG_COMMIT" || "$revision" != "$main" ]]; then
+            echo 'Main changed after the recheck. Dispatch a fresh run against current main.' >&2
             exit 1
+          fi
+          if [[ "$AUTOMATIC_RECHECK" == true ]]; then
+            latest=$(docker buildx imagetools inspect ghcr.io/robocode-dev/rumble-client:latest --format '{{.Manifest.Digest}}')
+            [[ "$latest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            if [[ "$IMAGE" != "ghcr.io/robocode-dev/rumble-client@$latest" ]]; then
+              echo 'The checked image is no longer the current release. Keeping the report only.'
+              exit 0
+            fi
           fi
           previous=()
           if [[ -n "$PREVIOUS_IMAGE_DIGEST" ]]; then
@@ -267,6 +319,7 @@ jobs:
           fi
           if jq -es 'length == 2 and .[0] == .[1]' bots/index.json "$candidate" > /dev/null; then
             echo 'Availability is unchanged.'
+            printf 'unchanged=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" | jq -e '
@@ -297,9 +350,12 @@ jobs:
           owner: robocode-dev
           repositories: ${{ github.event.repository.name }}
       - name: Publish the verified availability update
+        id: publish
         if: steps.prepare.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.recheck.outputs.publishable_image }}
+          CATALOG_COMMIT: ${{ needs.recheck.outputs.catalog_commit }}
           MODERATOR_TOKEN: ${{ steps.moderator.outputs.token }}
           PUBLISHER_TOKEN: ${{ steps.publisher.outputs.token }}
           TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
@@ -307,9 +363,17 @@ jobs:
         run: |
           set -euo pipefail
           main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          if [[ "$main" != "$GITHUB_SHA" ]]; then
-            echo 'Main changed before publication. Run the workflow again against current main.' >&2
+          if [[ "$main" != "$CATALOG_COMMIT" ]]; then
+            echo 'Main changed before publication. Dispatch a fresh run against current main.' >&2
             exit 1
+          fi
+          if [[ "$AUTOMATIC_RECHECK" == true ]]; then
+            latest=$(docker buildx imagetools inspect ghcr.io/robocode-dev/rumble-client:latest --format '{{.Manifest.Digest}}')
+            [[ "$latest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            if [[ "$IMAGE" != "ghcr.io/robocode-dev/rumble-client@$latest" ]]; then
+              echo 'The current release changed before publication. Keeping the report only.'
+              exit 0
+            fi
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -329,18 +393,19 @@ jobs:
             -f title="$title" -f head="$branch" -f base=main \
             -f body="Generated availability update from [the catalog recheck]($run_url).")
           [[ "$number" =~ ^[0-9]+$ ]]
-          reason=$(printf 'Availability recomputed from the complete recheck of %s.' "$GITHUB_SHA" | base64 -w0)
+          reason=$(printf 'Availability recomputed from the complete recheck of %s.' "$CATALOG_COMMIT" | base64 -w0)
           GH_TOKEN="$MODERATOR_TOKEN" python -m moderation.moderate --pr "$number" --sha "$head" \
-            --base-sha "$GITHUB_SHA" --kind catalog --reason-b64 "$reason" --run-url "$run_url"
+            --base-sha "$CATALOG_COMMIT" --kind catalog --reason-b64 "$reason" --run-url "$run_url"
           pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number")
           if ! jq -e --arg head "$head" '.merged and .head.sha == $head' <<< "$pull" > /dev/null; then
             echo "Catalog PR #$number was not merged. Rerun the recheck against current main." >&2
             exit 1
           fi
           printf 'Published Rumble availability via PR #%s.\n' "$number"
+          printf 'published=true\n' >> "$GITHUB_OUTPUT"
 
   notify_owners:
-    if: ${{ inputs.publish_availability && !inputs.test_python_alert && (!inputs.test_orbit_hold || inputs.test_owner_notice != '') && needs.publish.result == 'success' }}
+    if: ${{ (!inputs.test_orbit_hold || inputs.test_owner_notice != '') && needs.publish.outputs.notice_ready == 'true' }}
     needs: [recheck, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -351,7 +416,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.recheck.outputs.catalog_commit }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -387,13 +452,17 @@ jobs:
       - name: Notify the development recheck operator
         env:
           ALERT: ${{ needs.recheck.outputs.alert }}
-          MAINTAINER: ${{ vars.RUMBLE_RECHECK_MAINTAINER || github.actor }}
+          MAINTAINER: ${{ vars.RUMBLE_RECHECK_MAINTAINER }}
+          ACTOR: ${{ github.actor }}
           TEST_PYTHON_ALERT: ${{ inputs.test_python_alert }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$MAINTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]
+          if [[ -z "$MAINTAINER" && "$ACTOR" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]; then
+            MAINTAINER=$ACTOR
+          fi
+          [[ -z "$MAINTAINER" || "$MAINTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]]
           image=$(jq -er '.image | select(test("^(ghcr\\.io/robocode-dev/rumble-client@)?sha256:[0-9a-f]{64}$"))' <<< "$ALERT")
           case "$(jq -er '.code' <<< "$ALERT")" in
             platform_failure_cluster)
@@ -427,7 +496,7 @@ jobs:
             "$image" "$details" "$run_url")
           payload=$(jq -cn --arg title "$title" \
             --arg body "$body" --arg maintainer "$MAINTAINER" \
-            '{title: $title, body: $body, assignees: [$maintainer]}')
+            '{title: $title, body: $body, assignees: ([$maintainer] | map(select(length > 0)))}')
           issue_url=$(gh api --method POST "repos/$GITHUB_REPOSITORY/issues" --input - --jq .html_url <<< "$payload")
           echo "::error::$title. Operator alert: $issue_url"
           exit 1

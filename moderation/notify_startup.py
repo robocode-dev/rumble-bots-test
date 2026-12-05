@@ -32,13 +32,15 @@ def api(repo: str, path: str, payload: dict | None = None, *, pages: bool = Fals
     return json.loads(result.stdout)
 
 
-def marker(key: tuple[str, str]) -> str:
+def marker(key: tuple[str, str], test_id: str = "") -> str:
     digest = hashlib.sha256(json.dumps(key, ensure_ascii=False).encode("utf-8")).hexdigest()
+    if test_id:
+        return f"<!-- rumble-startup-hold-test:{test_id}:{digest} -->"
     return f"<!-- rumble-startup-hold:{digest} -->"
 
 
-def held_failures(catalog: dict, report: dict) -> list[tuple[dict, dict]]:
-    if report.get("testRun"):
+def held_failures(catalog: dict, report: dict, *, test: bool = False) -> list[tuple[dict, dict]]:
+    if bool(report.get("testRun")) != test:
         return []
     entries = {
         identity(entry): entry for entry in catalog["bots"]
@@ -48,6 +50,7 @@ def held_failures(catalog: dict, report: dict) -> list[tuple[dict, dict]]:
         (entry, result)
         for result in report["results"]
         if (entry := entries.get(identity(result))) is not None
+        and (not test or entry["name"] == "Orbit")
         and SOURCE_HASH.fullmatch(str(result.get("sourceHash", "")))
         and result["sourceHash"] == entry.get("sourceHash")
         and result.get("attempts") == ["battle_failed", "battle_failed"]
@@ -108,7 +111,7 @@ def describe_image(report: dict, url: str) -> str:
 
 
 def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: tuple[dict, str] | None,
-          teams: list[str], *, history_available: bool = True) -> dict:
+          teams: list[str], *, history_available: bool = True, test_id: str = "") -> dict:
     key = identity(entry)
     name, version = key
     if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", entry["owner"]):
@@ -152,36 +155,49 @@ def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: t
         evidence = f"Startup evidence from attempt {attempt}."
     remainder = f"\n\n[Download the full sanitized trace]({report_url})." if len(trace) > 100 else ""
     team_note = f"\n\nAffected teams {', '.join(teams)}." if teams else ""
+    title = f"Rumble startup hold for {name} {version}"
+    test_note = ""
+    if test_id:
+        title = f"[Test] {title} ({test_id})"
+        test_note = "\n\nThis controlled test intentionally stops Orbit from starting. No owner action is needed."
+        reproduction_note = "The commands below check the normal image. The test image deliberately changed the launcher."
     return {
-        "title": f"Rumble startup hold for {name} {version}",
+        "title": title,
         "body": (
-            f"@{entry['owner']} **{name} {version}** failed both startup attempts and is temporarily inactive.{team_note}\n\n"
+            f"@{entry['owner']} **{name} {version}** failed both startup attempts and is temporarily inactive."
+            f"{test_note}{team_note}\n\n"
             f"- Tested image and runtime versions {image}\n"
             f"- Last known passing image and runtime versions {previous}\n"
             f"- Failure code `battle_failed`\n\n"
             f"{reproduction_note}\n\n"
             f"```sh\n{setup}\n{command}\n```\n\n"
-            f"{evidence}{excerpt}{remainder}\n\n{marker(key)}"
+            f"{evidence}{excerpt}{remainder}\n\n{marker(key, test_id)}"
         ),
     }
 
 
-def notify(repo: str, catalog: dict, report: dict, run: int, artifact: int) -> None:
-    pending = held_failures(catalog, report)
+def notify(repo: str, catalog: dict, report: dict, run: int, artifact: int, *, test_id: str = "", actor: str = "") -> None:
+    pending = held_failures(catalog, report, test=bool(test_id))
+    if test_id and (len(pending) != 1 or pending[0][0]["owner"].casefold() != actor.casefold()):
+        raise ValueError("The test requires Orbit's verified hold and its owner as the dispatch operator.")
     if not pending:
         return
     notices = api(repo, "issues?state=all&creator=github-actions%5Bbot%5D&per_page=100", pages=True)
     bodies = [item.get("body") or "" for page in notices for item in page
               if "pull_request" not in item and item.get("user", {}).get("login") == "github-actions[bot]"]
     pending = [(entry, result) for entry, result in pending
-               if not any(marker(identity(entry)) in body for body in bodies)]
+               if not any(marker(identity(entry), test_id) in body for body in bodies)]
     if not pending:
+        if test_id:
+            print("The owner notice for this test ID already exists.")
         return
     previous, history_available = earlier_passes(repo, {identity(entry) for entry, _ in pending}, run)
     url = f"https://github.com/{repo}/actions/runs/{run}/artifacts/{artifact}"
     for _, result in pending:
         current = api(repo, "contents/bots/index.json?ref=main", raw=True)
-        still_held = held_failures(current, report | {"results": [result]})
+        still_held = held_failures(current, report | {"results": [result]}, test=bool(test_id))
+        if test_id and (len(still_held) != 1 or still_held[0][0]["owner"].casefold() != actor.casefold()):
+            raise ValueError("Orbit's hold or owner changed during the notice test.")
         if not still_held:
             continue
         [(entry, _)] = still_held
@@ -190,7 +206,7 @@ def notify(repo: str, catalog: dict, report: dict, run: int, artifact: int) -> N
                  if team.get("status") == "inactive" and team.get("inactiveReason") == "inactive_member"
                  and member in team.get("teamMembers", [])]
         payload = issue(entry, result, report, url, previous.get(identity(entry)), teams,
-                        history_available=history_available)
+                        history_available=history_available, test_id=test_id)
         created = api(repo, "issues", payload)
         print(f"Opened startup hold notice #{created['number']}.")
 
@@ -200,9 +216,13 @@ if __name__ == "__main__":
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--artifact", type=int, required=True)
+    parser.add_argument("--test-owner-notice", default="", help="Only notify Orbit's owner with this test ID")
     args = parser.parse_args()
     repository = os.environ["GITHUB_REPOSITORY"]
     if repository != "robocode-dev/rumble-bots-test":
         parser.error("Owner notices are enabled only in the development Rumble.")
+    if args.test_owner_notice and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args.test_owner_notice):
+        parser.error("The test ID must contain 1 to 40 lowercase letters, digits or hyphens.")
     notify(repository, json.loads(args.catalog.read_bytes()), json.loads(args.report.read_bytes()),
-           int(os.environ["GITHUB_RUN_ID"]), args.artifact)
+           int(os.environ["GITHUB_RUN_ID"]), args.artifact, test_id=args.test_owner_notice,
+           actor=os.environ.get("GITHUB_ACTOR", ""))

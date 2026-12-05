@@ -45,6 +45,30 @@ class NotifyStartupTest(unittest.TestCase):
             notify(REPO, self.catalog, self.report, 50, 60)
         remote.assert_called_once()
 
+    def testRBC052_IntegrationPositive_opt_in_test_notice_deduplicates_without_consuming_the_real_notice(self):
+        test = self.report | {"testRun": True}
+        key = ("Orbit", "1.0.0")
+        real = {"body": marker(key), "user": {"login": "github-actions[bot]"}}
+        with patch("moderation.notify_startup.api", side_effect=[[[real]], self.catalog, {"number": 123}]) as remote:
+            with patch("moderation.notify_startup.earlier_passes", return_value=({}, True)):
+                notify(REPO, self.catalog, test, 50, 60, test_id="owner-check", actor="example-owner")
+        notice = remote.call_args.args[2]
+        self.assertIn("[Test]", notice["title"])
+        self.assertIn(marker(key, "owner-check"), notice["body"])
+        self.assertNotIn(marker(key), notice["body"])
+        with patch("moderation.notify_startup.api", return_value=[[
+            notice | {"state": "closed", "user": {"login": "github-actions[bot]"}},
+        ]]) as remote:
+            notify(REPO, self.catalog, test, 51, 61, test_id="owner-check", actor="example-owner")
+        remote.assert_called_once()
+
+    def testRBC052_IntegrationNegative_opt_in_test_refuses_other_dispatch_actors(self):
+        with patch("moderation.notify_startup.api") as remote:
+            with self.assertRaisesRegex(ValueError, "owner as the dispatch operator"):
+                notify(REPO, self.catalog, self.report | {"testRun": True}, 50, 60,
+                       test_id="owner-check", actor="other-owner")
+        remote.assert_not_called()
+
     def testRBC052_IntegrationNegative_unpublished_test_and_dependency_failures_do_not_notify(self):
         self.assertEqual(held_failures(self.catalog, self.report | {"testRun": True}), [])
         self.assertEqual(held_failures(self.catalog, self.report | {"results": [

@@ -23,6 +23,9 @@ on:
         description: Test publication with an intentional startup failure for Orbit
         type: boolean
         default: false
+      test_owner_notice:
+        description: Optional test ID for Orbit's owner notice and its repeat check
+        type: string
 
 permissions: {}
 
@@ -66,9 +69,20 @@ jobs:
           TEST_PYTHON_ALERT: ${{ inputs.test_python_alert }}
           PUBLISH_AVAILABILITY: ${{ inputs.publish_availability }}
           TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
+          TEST_OWNER_NOTICE: ${{ inputs.test_owner_notice }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -n "$TEST_OWNER_NOTICE" ]]; then
+            if [[ "$TEST_ORBIT_HOLD" != true || ! "$TEST_OWNER_NOTICE" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] ||
+               ! jq -e --arg owner "$GITHUB_ACTOR" '
+                 any(.bots[]; .name == "Orbit" and (.status == "active" or .inactiveReason == "startup_failure")
+                   and (.owner | ascii_downcase) == ($owner | ascii_downcase))
+               ' bots/index.json > /dev/null; then
+              echo 'An owner notice test requires the Orbit hold test, a test ID and dispatch by Orbit’s owner.' >&2
+              exit 1
+            fi
+          fi
           if [[ "$TEST_ORBIT_HOLD" == true && ( "$PUBLISH_AVAILABILITY" != true ||
                 "$TEST_PYTHON_ALERT" == true || -n "$IMAGE_DIGEST" || -n "$PREVIOUS_IMAGE_DIGEST" ) ]]; then
             echo 'The Orbit hold test requires publication enabled, the platform alert test disabled, and both digests blank.' >&2
@@ -216,6 +230,7 @@ jobs:
           IMAGE: ${{ needs.recheck.outputs.publishable_image }}
           PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
           TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
+          TEST_OWNER_NOTICE: ${{ inputs.test_owner_notice }}
         shell: bash
         run: |
           set -euo pipefail
@@ -232,9 +247,13 @@ jobs:
           candidate="$RUNNER_TEMP/recheck-candidate.json"
           python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$IMAGE" \
             --report "$RUNNER_TEMP/recheck-publication/recheck-report.json" --for-publication "${previous[@]}" > "$candidate"
-          if [[ "$TEST_ORBIT_HOLD" == true ]] && ! jq -es '
+          if [[ "$TEST_ORBIT_HOLD" == true ]] && ! jq -es --arg notice "$TEST_OWNER_NOTICE" '
             .[0] as $base | .[1] as $candidate |
-            ([$base.bots[] | select(.status == "active" and (.name == "Orbit" or .name == "OrbitVector"))] | length == 2)
+            ([$base.bots[] | select(.status == "active" and (.name == "Orbit" or .name == "OrbitVector"))] | length == 2
+            or ($notice != "" and
+                any($base.bots[]; .name == "Orbit" and .status == "inactive" and .inactiveReason == "startup_failure") and
+                any($base.bots[]; .name == "OrbitVector" and .status == "inactive" and .inactiveReason == "inactive_member") and
+                all($base.bots[]; .status != "active" or (.name != "Orbit" and .name != "OrbitVector"))))
             and ($candidate == ($base | .bots |= map(
               if .status == "active" and .name == "Orbit" then
                 . + {status: "inactive", inactiveReason: "startup_failure"}
@@ -243,7 +262,7 @@ jobs:
               else . end
             )))
           ' bots/index.json "$candidate" > /dev/null; then
-            echo 'The Orbit hold test must change only the active Orbit and its team OrbitVector.' >&2
+            echo 'The test must place only Orbit and OrbitVector on hold or retain those holds for an owner notice repeat.' >&2
             exit 1
           fi
           if jq -es 'length == 2 and .[0] == .[1]' bots/index.json "$candidate" > /dev/null; then
@@ -321,7 +340,7 @@ jobs:
           printf 'Published Rumble availability via PR #%s.\n' "$number"
 
   notify_owners:
-    if: ${{ inputs.publish_availability && !inputs.test_orbit_hold && !inputs.test_python_alert && needs.publish.result == 'success' }}
+    if: ${{ inputs.publish_availability && !inputs.test_python_alert && (!inputs.test_orbit_hold || inputs.test_owner_notice != '') && needs.publish.result == 'success' }}
     needs: [recheck, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -346,6 +365,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_ID: ${{ needs.recheck.outputs.report_artifact }}
+          TEST_OWNER_NOTICE: ${{ inputs.test_owner_notice }}
         shell: bash
         run: |
           set -euo pipefail
@@ -353,7 +373,8 @@ jobs:
           gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/$GITHUB_REPOSITORY/contents/bots/index.json?ref=main" > "$published"
           python -m moderation.notify_startup --catalog "$published" \
-            --report "$RUNNER_TEMP/recheck-notices/recheck-report.json" --artifact "$ARTIFACT_ID"
+            --report "$RUNNER_TEMP/recheck-notices/recheck-report.json" --artifact "$ARTIFACT_ID" \
+            --test-owner-notice "$TEST_OWNER_NOTICE"
 
   alert:
     if: ${{ !cancelled() && needs.recheck.outputs.alert != '' }}

@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 from moderation.recheck_catalog import identity
-from moderation.recheck_manifest import COMMIT, IMAGE
+from moderation.recheck_manifest import COMMIT, IMAGE, SOURCE_HASH
 from scripts.validate_bot import STARTUP_FAILURE
 
 
@@ -36,14 +36,20 @@ def marker(key: tuple[str, str]) -> str:
 
 
 def held_failures(catalog: dict, report: dict) -> list[tuple[dict, dict]]:
-    if report.get("testRun") or catalog.get("commit") != report.get("sourceCommit"):
+    if report.get("testRun"):
         return []
     entries = {
         identity(entry): entry for entry in catalog["bots"]
         if entry.get("status") == "inactive" and entry.get("inactiveReason") == STARTUP_FAILURE
     }
-    return [(entries[identity(result)], result) for result in report["results"]
-            if identity(result) in entries and result.get("attempts") == ["battle_failed", "battle_failed"]]
+    return [
+        (entry, result)
+        for result in report["results"]
+        if (entry := entries.get(identity(result))) is not None
+        and SOURCE_HASH.fullmatch(str(result.get("sourceHash", "")))
+        and result["sourceHash"] == entry.get("sourceHash")
+        and result.get("attempts") == ["battle_failed", "battle_failed"]
+    ]
 
 
 def earlier_passes(repo: str, keys: set[tuple[str, str]], before_run: int) -> dict:
@@ -68,7 +74,7 @@ def earlier_passes(repo: str, keys: set[tuple[str, str]], before_run: int) -> di
                 report = json.loads((Path(directory) / "recheck-report.json").read_bytes())
         except (OSError, ValueError, subprocess.SubprocessError):
             continue
-        if report.get("testRun") or not report.get("imageDetails") or not IMAGE.fullmatch(report.get("image", "")):
+        if report.get("testRun") or not IMAGE.fullmatch(report.get("image", "")):
             continue
         passed = {identity(result) for result in report["results"] if result["outcome"] == "passed"}
         for key in passed & keys:
@@ -100,6 +106,7 @@ def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: t
     previous = describe_image(*last_pass) if last_pass else "No earlier passing image report is available."
     setup = f"docker pull {report['image']}"
     image_argument = report["image"]
+    reproduction_note = "Run the following from the bot repository to repeat the startup check on the tested image."
     if report["image"].startswith("sha256:"):
         revision = report.get("clientRevision", "")
         if not COMMIT.fullmatch(revision):
@@ -111,9 +118,14 @@ def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: t
             """image=$(docker image inspect rumble-recheck:local --format '{{.Id}}')"""
         )
         image_argument = '"$image"'
+        reproduction_note = (
+            "The tested image was local to the GitHub runner. From the bot repository, use the commands below to "
+            "build a new image from the same client revision and attempt to reproduce the failure. The build can "
+            "resolve newer runtime patches. Compare the versions it reports with the tested versions above."
+        )
     command = (
         f"python -m moderation.recheck --catalog-commit {report['catalogCommit']} "
-        f"--image {image_argument} --bot {shlex.quote(f'{name} {version}')}"
+        f"--image {image_argument} --image-details --bot {shlex.quote(f'{name} {version}')}"
     )
     trace = result.get("startupTrace", [])
     trace = [line for line in trace if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}:[0-9]{1,7}|[A-Za-z]{3,48}(?:Error|Exception)", line)]
@@ -127,7 +139,7 @@ def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: t
             f"- Tested image and runtime versions {image}\n"
             f"- Last known passing image and runtime versions {previous}\n"
             f"- Failure code `battle_failed`\n\n"
-            f"From the bot repository, run the following to reproduce the pinned startup check.\n\n"
+            f"{reproduction_note}\n\n"
             f"```sh\n{setup}\n{command}\n```\n\n"
             f"Startup evidence from the second attempt.{excerpt}{remainder}\n\n{marker(key)}"
         ),
@@ -147,10 +159,12 @@ def notify(repo: str, catalog: dict, report: dict, run: int, artifact: int) -> N
         return
     previous = earlier_passes(repo, {identity(entry) for entry, _ in pending}, run)
     url = f"https://github.com/{repo}/actions/runs/{run}/artifacts/{artifact}"
-    for entry, result in pending:
+    for _, result in pending:
         current = api(repo, "contents/bots/index.json?ref=main", raw=True)
-        if current.get("commit") != catalog.get("commit") or entry not in current["bots"]:
+        still_held = held_failures(current, report | {"results": [result]})
+        if not still_held:
             continue
+        [(entry, _)] = still_held
         member = " ".join(identity(entry))
         teams = [" ".join(identity(team)) for team in current["bots"]
                  if team.get("status") == "inactive" and team.get("inactiveReason") == "inactive_member"

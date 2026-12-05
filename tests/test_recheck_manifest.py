@@ -119,6 +119,9 @@ class RecheckManifestTest(unittest.TestCase):
             "Alpha": "battle_failed", "Bravo": "infrastructure_error", "Fire": "passed",
             "Pair": "reference_check_failed", "TrackFire": "passed",
         })
+        manifest = build_manifest(self.root, revision, IMAGE)
+        self.assertEqual({bot["name"]: bot["sourceHash"] for bot in report["results"]},
+                         {bot["name"]: bot["sourceHash"] for bot in manifest["bots"]})
         self.assertNotIn("Private detail", json.dumps(report))
 
     def testRBC043_IntegrationNegative_a_failed_control_does_not_assign_a_bot_failure(self) -> None:

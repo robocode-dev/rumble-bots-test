@@ -9,6 +9,7 @@ from moderation.startup_diagnostics import startup_trace
 
 REPO = "robocode-dev/rumble-bots-test"
 SOURCE = "c" * 40
+HASH = "sha256:" + "b" * 64
 ARTIFACT = "https://github.com/robocode-dev/rumble-bots-test/actions/runs/50/artifacts/60"
 IMAGE = "ghcr.io/robocode-dev/rumble-client@sha256:" + "a" * 64
 
@@ -16,11 +17,12 @@ IMAGE = "ghcr.io/robocode-dev/rumble-client@sha256:" + "a" * 64
 class NotifyStartupTest(unittest.TestCase):
     def setUp(self):
         self.entry = {"name": "Orbit", "version": "1.0.0", "owner": "example-owner", "status": "inactive",
-                      "inactiveReason": "startup_failure"}
+                      "inactiveReason": "startup_failure", "sourceHash": HASH}
         self.team = {"name": "OrbitVector", "version": "2.0.0", "owner": "other-owner", "status": "inactive",
                      "inactiveReason": "inactive_member", "teamMembers": ["Orbit 1.0.0", "Vector 1.0.0"]}
         self.catalog = {"commit": SOURCE, "bots": [self.entry, self.team]}
-        self.result = {"name": "Orbit", "version": "1.0.0", "attempts": ["battle_failed", "battle_failed"],
+        self.result = {"name": "Orbit", "version": "1.0.0", "sourceHash": HASH,
+                       "attempts": ["battle_failed", "battle_failed"],
                        "startupTrace": ["Orbit.py:42", "ValueError"]}
         self.report = {"sourceCommit": SOURCE, "catalogCommit": "d" * 40, "image": IMAGE,
                        "imageDetails": {"Client": "0.6.0-SNAPSHOT", "Python": "3.14.2"}, "results": [self.result]}
@@ -44,7 +46,12 @@ class NotifyStartupTest(unittest.TestCase):
 
     def testRBC052_IntegrationNegative_unpublished_test_and_dependency_failures_do_not_notify(self):
         self.assertEqual(held_failures(self.catalog, self.report | {"testRun": True}), [])
-        self.assertEqual(held_failures(self.catalog, self.report | {"sourceCommit": "e" * 40}), [])
+        self.assertEqual(held_failures(self.catalog, self.report | {"results": [
+            self.result | {"sourceHash": "sha256:" + "e" * 64},
+        ]}), [])
+        self.assertEqual(held_failures(self.catalog, self.report | {"results": [
+            self.result | {"sourceHash": None},
+        ]}), [])
         result = self.result | {"name": self.team["name"], "version": self.team["version"]}
         self.assertEqual(held_failures(self.catalog, self.report | {"results": [result]}), [])
         self.assertEqual(held_failures(self.catalog, self.report | {"results": [self.result | {"attempts": ["battle_failed"]}]}), [])
@@ -56,11 +63,23 @@ class NotifyStartupTest(unittest.TestCase):
                 notify(REPO, self.catalog, self.report, 50, 60)
         self.assertEqual(remote.call_count, 2)
 
+    def testRBC052_IntegrationPositive_unrelated_submissions_keep_the_same_hold_notifiable(self):
+        catalog = self.catalog | {"commit": "e" * 40}
+        current = catalog | {"commit": "f" * 40}
+        with patch("moderation.notify_startup.api", side_effect=[[], current, {"number": 123}]) as remote:
+            with patch("moderation.notify_startup.earlier_passes", return_value={}):
+                notify(REPO, catalog, self.report, 50, 60)
+        self.assertEqual(remote.call_count, 3)
+        self.assertIn("@example-owner", remote.call_args.args[2]["body"])
+
     def testRBC052_IntegrationPositive_local_image_reproduction_uses_the_pinned_client(self):
         local = self.report | {"image": "sha256:" + "a" * 64, "clientRevision": "f" * 40}
         body = issue(self.entry, self.result, local, ARTIFACT, None, [])["body"]
         self.assertIn("git -C rumble-client checkout " + "f" * 40, body)
         self.assertIn('--image "$image"', body)
+        self.assertIn("--image-details", body)
+        self.assertIn("build a new image", body)
+        self.assertIn("can resolve newer runtime patches", body)
 
     def testRBC052_IntegrationPositive_prior_image_search_skips_test_and_failed_reports(self):
         found = {"image": IMAGE, "imageDetails": {"Python": "3.14.2"}, "results": [
@@ -80,6 +99,20 @@ class NotifyStartupTest(unittest.TestCase):
             with patch("moderation.notify_startup.subprocess.run", side_effect=download):
                 result = earlier_passes(REPO, {("Orbit", "1.0.0")}, 50)
         self.assertEqual(result, {("Orbit", "1.0.0"): (found, f"https://github.com/{REPO}/actions/runs/47/artifacts/82")})
+
+    def testRBC052_IntegrationPositive_retained_pass_without_versions_is_linked(self):
+        found = {"image": IMAGE, "results": [{"name": "Orbit", "version": "1.0.0", "outcome": "passed"}]}
+
+        def download(args, **_):
+            (Path(args[-1]) / "recheck-report.json").write_text(json.dumps(found), encoding="utf-8")
+
+        runs = [{"workflow_runs": [{"id": 49}]}]
+        artifacts = {"artifacts": [{"id": 80, "name": "recheck-report-1", "expired": False}]}
+        with patch("moderation.notify_startup.api", side_effect=[runs, artifacts]):
+            with patch("moderation.notify_startup.subprocess.run", side_effect=download):
+                previous = earlier_passes(REPO, {("Orbit", "1.0.0")}, 50)[("Orbit", "1.0.0")]
+        body = issue(self.entry, self.result, self.report, ARTIFACT, previous, [])["body"]
+        self.assertIn(f"`{IMAGE}` ([runtime versions unavailable](https://github.com/{REPO}/actions/runs/49/artifacts/80))", body)
 
     def testRBC052_IntegrationNegative_trace_drops_messages_paths_and_unrelated_frames(self):
         stderr = """

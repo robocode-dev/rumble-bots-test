@@ -184,6 +184,7 @@ def recheck(root: Path, catalog_commit: str, image: str, bot_identity: str | Non
             "name": bot["name"],
             "version": bot["version"],
             "platform": bot["platform"],
+            "sourceHash": bot["sourceHash"],
             "outcome": history[-1] if history else outcomes.get(path, "reference_check_failed"),
             "attempts": history,
             **({"startupTrace": verdicts[-1].trace} if history == ["battle_failed", "battle_failed"] else {}),

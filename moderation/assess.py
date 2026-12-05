@@ -24,6 +24,7 @@ from scripts.validate_bot import (  # noqa: E402
     resolve_teams,
     validate_bot,
 )
+from moderation.startup_diagnostics import startup_trace  # noqa: E402
 
 IMAGE = "ghcr.io/robocode-dev/rumble-client@sha256:204ff400b723f201066f2099e102cae238997b3d4b9fffe6895e46a5e663f288"
 STATUS = "bot-moderation"
@@ -42,6 +43,7 @@ AUTO_MERGE_SUFFIXES = SOURCE_EXTENSIONS | {".json", ".sh", ".cmd", ".csproj", ".
 class Verdict:
     kind: str  # clean, reject, escalate
     reason: str
+    trace: tuple[str, ...] = ()
 
 
 def git(*args: str) -> str:
@@ -184,7 +186,11 @@ def run_smoke(
             return Verdict("escalate", f"Battle container could not start: {output}")
         if "Failed to start the native thread" in result.stderr or "pthread_create failed" in result.stderr:
             return Verdict("escalate", f"Battle runner exhausted its process limit: {output}")
-        return Verdict("reject", f"One-round battle failed: {output}")
+        submitted_sources = {
+            path.name for source, target in mounts if target.startswith("/submitted/")
+            for path in source.rglob("*") if path.suffix in SOURCE_EXTENSIONS
+        }
+        return Verdict("reject", f"One-round battle failed: {output}", startup_trace(result.stderr, submitted_sources))
     if f"RUMBLE_BATTLE_READY {name} {version}" not in result.stdout:
         return Verdict("escalate", "Battle finished without the expected completion proof")
     return Verdict("clean", f"{name} {version} completed one round against {reference}; source and security checks passed")

@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from moderation.assess import SmokeTeam, Verdict, run_battle, run_team_battle
-from moderation.recheck_manifest import ROOT, build_manifest
+from moderation.recheck_manifest import COMMIT, ROOT, build_manifest
+from moderation.startup_diagnostics import image_details
 from scripts.validate_bot import tree_hash
 
 
@@ -45,16 +46,16 @@ def outcome_of(verdict: Verdict) -> str:
     }[verdict.kind]
 
 
-def run_with_retry(battle: Callable[[], str]) -> list[str]:
+def run_with_retry(battle: Callable[[], Verdict]) -> list[Verdict]:
     first = battle()
-    if first == "battle_failed":
+    if outcome_of(first) == "battle_failed":
         return [first, battle()]
     return [first]
 
 
 def check_individuals(
     work: Path, selected_paths: set[str], entries: dict[str, dict[str, Any]],
-    intact: set[str], image: str, attempts: dict[str, list[str]],
+    intact: set[str], image: str, attempts: dict[str, list[Verdict]],
 ) -> str:
     if not selected_paths:
         return "not_needed"
@@ -63,17 +64,18 @@ def check_individuals(
     if not set(REFERENCE_PATHS) <= intact:
         return "source_hash_mismatch"
 
-    def run(path: str) -> str:
+    def run(path: str) -> Verdict:
         bot = entries[path]
-        return outcome_of(run_battle(
+        return run_battle(
             work / path, bot["name"], bot["version"], image=image, reference_root=work / REFERENCE_ROOT,
-        ))
+        )
 
     fire_path = REFERENCE_PATHS[0]
-    reference = run(fire_path)
+    control = run(fire_path)
+    reference = outcome_of(control)
     if reference == "passed":
         if fire_path in selected_paths:
-            attempts[fire_path] = [reference]
+            attempts[fire_path] = [control]
         for path in sorted((selected_paths & intact) - {fire_path}):
             attempts[path] = run_with_retry(lambda: run(path))
     return reference
@@ -90,7 +92,7 @@ def reference_team(work: Path, name: str, member_paths: tuple[str, str], entries
 
 def check_teams(
     work: Path, rosters: dict[str, tuple[str, ...]], entries: dict[str, dict[str, Any]],
-    intact: set[str], image: str, outcomes: dict[str, str], attempts: dict[str, list[str]],
+    intact: set[str], image: str, outcomes: dict[str, str], attempts: dict[str, list[Verdict]],
 ) -> str:
     ready = {}
     for path, members in rosters.items():
@@ -130,7 +132,7 @@ def check_teams(
             if team.directory.name == name:
                 name = "RumbleRecheckAlternate"
             opponent = reference_team(work, name, (available[0], available[1]), entries)
-            attempts[path] = run_with_retry(lambda: outcome_of(run_team_battle(team, opponent, image=image)))
+            attempts[path] = run_with_retry(lambda: run_team_battle(team, opponent, image=image))
     return reference
 
 
@@ -169,21 +171,29 @@ def recheck(root: Path, catalog_commit: str, image: str, bot_identity: str | Non
             extract_sources(root, manifest["sourceCommit"], paths, work)
         intact = {path for path in paths if tree_hash(work / path) == by_path[path]["sourceHash"]}
         outcomes = dict.fromkeys(selected_paths - intact, "source_hash_mismatch")
-        attempts: dict[str, list[str]] = {}
+        attempts: dict[str, list[Verdict]] = {}
         reference_outcome = check_individuals(work, individuals, by_path, intact, image, attempts)
         team_reference = check_teams(work, rosters, by_path, intact, image, outcomes, attempts)
 
     results = []
     for bot in selected:
         path = bot["path"]
-        history = attempts.get(path, [])
-        results.append({
+        verdicts = attempts.get(path, [])
+        history = [outcome_of(verdict) for verdict in verdicts]
+        result = {
             "name": bot["name"],
             "version": bot["version"],
             "platform": bot["platform"],
+            "sourceHash": bot["sourceHash"],
             "outcome": history[-1] if history else outcomes.get(path, "reference_check_failed"),
             "attempts": history,
-        })
+        }
+        if history == ["battle_failed", "battle_failed"]:
+            for attempt in (2, 1):
+                if trace := verdicts[attempt - 1].trace:
+                    result.update(startupTrace=trace, startupTraceAttempt=attempt)
+                    break
+        results.append(result)
     return manifest | {
         "referenceOutcome": reference_outcome, "teamReferenceOutcome": team_reference, "results": results,
     }
@@ -194,9 +204,20 @@ def main() -> int:
     parser.add_argument("--catalog-commit", required=True, help="Full Git SHA of the committed catalog")
     parser.add_argument("--image", required=True, help="Rumble client image pinned by digest")
     parser.add_argument("--bot", help="Limit the check to one exact 'name version' identity")
+    parser.add_argument("--image-details", action="store_true", help="Report versions installed in the selected image")
+    parser.add_argument("--client-revision", help="Source revision used to build a runner-local image")
+    parser.add_argument("--test-run", action="store_true", help="Mark evidence produced by a controlled test")
     args = parser.parse_args()
+    if args.client_revision and not COMMIT.fullmatch(args.client_revision):
+        parser.error("--client-revision must be a full Git commit")
     try:
         report = recheck(ROOT, args.catalog_commit, args.image, args.bot)
+        if args.image_details:
+            report["imageDetails"] = image_details(args.image)
+        if args.client_revision:
+            report["clientRevision"] = args.client_revision
+        if args.test_run:
+            report["testRun"] = True
     except subprocess.CalledProcessError:
         print("The pinned Git snapshot or catalog file is unavailable.", file=sys.stderr)
         return 1

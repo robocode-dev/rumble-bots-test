@@ -119,6 +119,9 @@ class RecheckManifestTest(unittest.TestCase):
             "Alpha": "battle_failed", "Bravo": "infrastructure_error", "Fire": "passed",
             "Pair": "reference_check_failed", "TrackFire": "passed",
         })
+        manifest = build_manifest(self.root, revision, IMAGE)
+        self.assertEqual({bot["name"]: bot["sourceHash"] for bot in report["results"]},
+                         {bot["name"]: bot["sourceHash"] for bot in manifest["bots"]})
         self.assertNotIn("Private detail", json.dumps(report))
 
     def testRBC043_IntegrationNegative_a_failed_control_does_not_assign_a_bot_failure(self) -> None:
@@ -230,6 +233,18 @@ class RecheckManifestTest(unittest.TestCase):
                 self.assertEqual(result["attempts"], expected)
                 self.assertEqual(result["outcome"], "infrastructure_error")
                 self.assertEqual(battle.call_count, len(expected) + 1)
+
+    def testRBC052_IntegrationPositive_confirmed_failure_retains_the_latest_available_trace(self) -> None:
+        revision = self.checked_catalog()
+        first = Verdict("reject", "", ("Alpha.java:42", "IllegalStateException"))
+        for retry, expected in (
+            (Verdict("reject", ""), (1, first.trace)),
+            (Verdict("reject", "", ("Alpha.java:50",)), (2, ("Alpha.java:50",))),
+        ):
+            with self.subTest(retry=retry):
+                with patch("moderation.recheck.run_battle", side_effect=[Verdict("clean", ""), first, retry]):
+                    result, = recheck(self.root, revision, IMAGE, "Alpha 1.0.0")["results"]
+                self.assertEqual((result["startupTraceAttempt"], result["startupTrace"]), expected)
 
     def testRBC045_IntegrationPositive_a_team_retry_keeps_the_same_roster_opponent_and_image(self) -> None:
         revision = self.team_catalog()

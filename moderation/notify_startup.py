@@ -11,13 +11,15 @@ import shlex
 import subprocess
 import tempfile
 from pathlib import Path
+from time import monotonic
 
 from moderation.recheck_catalog import identity
 from moderation.recheck_manifest import COMMIT, IMAGE, SOURCE_HASH
 from scripts.validate_bot import STARTUP_FAILURE
 
 
-def api(repo: str, path: str, payload: dict | None = None, *, pages: bool = False, raw: bool = False):
+def api(repo: str, path: str, payload: dict | None = None, *, pages: bool = False, raw: bool = False,
+        timeout: float = 60):
     command = ["gh", "api", f"repos/{repo}/{path}"]
     if pages:
         command.extend(["--paginate", "--slurp"])
@@ -26,7 +28,7 @@ def api(repo: str, path: str, payload: dict | None = None, *, pages: bool = Fals
     if payload is not None:
         command.extend(["--method", "POST", "--input", "-"])
     result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
-                            capture_output=True, encoding="utf-8", check=True, timeout=60)
+                            capture_output=True, encoding="utf-8", check=True, timeout=timeout)
     return json.loads(result.stdout)
 
 
@@ -52,35 +54,46 @@ def held_failures(catalog: dict, report: dict) -> list[tuple[dict, dict]]:
     ]
 
 
-def earlier_passes(repo: str, keys: set[tuple[str, str]], before_run: int) -> dict:
+def earlier_passes(repo: str, keys: set[tuple[str, str]], before_run: int) -> tuple[dict, bool]:
     passes = {}
-    pages = api(repo, "actions/workflows/recheck-catalog.yml/runs?branch=main&status=completed&per_page=100", pages=True)
-    runs = sorted((run["id"] for page in pages for run in page["workflow_runs"]), reverse=True)
-    for run in runs:
-        if not keys:
-            break
-        if run >= before_run:
-            continue
-        artifacts = api(repo, f"actions/runs/{run}/artifacts")["artifacts"]
-        reports = [item for item in artifacts if not item["expired"] and re.fullmatch(r"recheck-report-[0-9]+", item["name"])]
-        if not reports:
-            continue
-        artifact = max(reports, key=lambda item: int(item["name"].rsplit("-", 1)[1]))
-        try:
+    deadline = monotonic() + 120
+
+    def time_left() -> float:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Previous passing reports lookup ran out of time.")
+        return min(60, remaining)
+
+    try:
+        pages = api(repo, "actions/workflows/recheck-catalog.yml/runs?branch=main&status=completed&per_page=100",
+                    pages=True, timeout=time_left())
+        runs = sorted((run["id"] for page in pages for run in page["workflow_runs"]), reverse=True)
+        for run in runs:
+            if not keys:
+                break
+            if run >= before_run:
+                continue
+            artifacts = api(repo, f"actions/runs/{run}/artifacts", timeout=time_left())["artifacts"]
+            reports = [item for item in artifacts
+                       if not item["expired"] and re.fullmatch(r"recheck-report-[0-9]+", item["name"])]
+            if not reports:
+                continue
+            artifact = max(reports, key=lambda item: int(item["name"].rsplit("-", 1)[1]))
             with tempfile.TemporaryDirectory(prefix="rumble-pass-") as directory:
                 subprocess.run(["gh", "run", "download", str(run), "--repo", repo,
                                 "--name", artifact["name"], "--dir", directory],
-                               capture_output=True, check=True, timeout=60)
+                               capture_output=True, check=True, timeout=time_left())
                 report = json.loads((Path(directory) / "recheck-report.json").read_bytes())
-        except (OSError, ValueError, subprocess.SubprocessError):
-            continue
-        if report.get("testRun") or not IMAGE.fullmatch(report.get("image", "")):
-            continue
-        passed = {identity(result) for result in report["results"] if result["outcome"] == "passed"}
-        for key in passed & keys:
-            passes[key] = (report, f"https://github.com/{repo}/actions/runs/{run}/artifacts/{artifact['id']}")
-        keys -= passed
-    return passes
+            if report.get("testRun") or not IMAGE.fullmatch(report.get("image", "")):
+                continue
+            passed = {identity(result) for result in report["results"] if result["outcome"] == "passed"}
+            for key in passed & keys:
+                passes[key] = (report, f"https://github.com/{repo}/actions/runs/{run}/artifacts/{artifact['id']}")
+            keys -= passed
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print("Previous passing reports are temporarily unavailable.")
+        return passes, False
+    return passes, True
 
 
 def describe_image(report: dict, url: str) -> str:
@@ -95,7 +108,7 @@ def describe_image(report: dict, url: str) -> str:
 
 
 def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: tuple[dict, str] | None,
-          teams: list[str]) -> dict:
+          teams: list[str], *, history_available: bool = True) -> dict:
     key = identity(entry)
     name, version = key
     if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", entry["owner"]):
@@ -103,7 +116,11 @@ def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: t
     if not COMMIT.fullmatch(report.get("catalogCommit", "")):
         raise ValueError("The recheck report has no pinned catalog revision.")
     image = describe_image(report, report_url)
-    previous = describe_image(*last_pass) if last_pass else "No earlier passing image report is available."
+    previous = "No earlier passing image report is available."
+    if last_pass:
+        previous = describe_image(*last_pass)
+    elif not history_available:
+        previous = "The lookup for earlier passing image reports is temporarily unavailable."
     setup = f"docker pull {report['image']}"
     image_argument = report["image"]
     reproduction_note = "Run the following from the bot repository to repeat the startup check on the tested image."
@@ -130,6 +147,9 @@ def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: t
     trace = result.get("startupTrace", [])
     trace = [line for line in trace if re.fullmatch(r"[A-Za-z0-9_.-]{1,100}:[0-9]{1,7}|[A-Za-z]{3,48}(?:Error|Exception)", line)]
     excerpt = ("\n\n```text\n" + "\n".join(trace[:100]) + "\n```") if trace else " No bot stack trace was available."
+    evidence = "Startup evidence."
+    if trace and (attempt := result.get("startupTraceAttempt")) in (1, 2):
+        evidence = f"Startup evidence from attempt {attempt}."
     remainder = f"\n\n[Download the full sanitized trace]({report_url})." if len(trace) > 100 else ""
     team_note = f"\n\nAffected teams {', '.join(teams)}." if teams else ""
     return {
@@ -141,7 +161,7 @@ def issue(entry: dict, result: dict, report: dict, report_url: str, last_pass: t
             f"- Failure code `battle_failed`\n\n"
             f"{reproduction_note}\n\n"
             f"```sh\n{setup}\n{command}\n```\n\n"
-            f"Startup evidence from the second attempt.{excerpt}{remainder}\n\n{marker(key)}"
+            f"{evidence}{excerpt}{remainder}\n\n{marker(key)}"
         ),
     }
 
@@ -157,7 +177,7 @@ def notify(repo: str, catalog: dict, report: dict, run: int, artifact: int) -> N
                if not any(marker(identity(entry)) in body for body in bodies)]
     if not pending:
         return
-    previous = earlier_passes(repo, {identity(entry) for entry, _ in pending}, run)
+    previous, history_available = earlier_passes(repo, {identity(entry) for entry, _ in pending}, run)
     url = f"https://github.com/{repo}/actions/runs/{run}/artifacts/{artifact}"
     for _, result in pending:
         current = api(repo, "contents/bots/index.json?ref=main", raw=True)
@@ -169,7 +189,9 @@ def notify(repo: str, catalog: dict, report: dict, run: int, artifact: int) -> N
         teams = [" ".join(identity(team)) for team in current["bots"]
                  if team.get("status") == "inactive" and team.get("inactiveReason") == "inactive_member"
                  and member in team.get("teamMembers", [])]
-        created = api(repo, "issues", issue(entry, result, report, url, previous.get(identity(entry)), teams))
+        payload = issue(entry, result, report, url, previous.get(identity(entry)), teams,
+                        history_available=history_available)
+        created = api(repo, "issues", payload)
         print(f"Opened startup hold notice #{created['number']}.")
 
 

@@ -10,7 +10,10 @@ EXCEPTION = re.compile(
     r"(ModuleNotFoundError|ImportError|SyntaxError|NameError|TypeError|ValueError|RuntimeError|"
     r"FileNotFoundError|AttributeError|IndexError|KeyError|ZeroDivisionError|AssertionError|"
     r"NullPointerException|IllegalArgumentException|IllegalStateException|ClassNotFoundException|"
-    r"NumberFormatException|InvalidOperationException|FileNotFoundException|NullReferenceException|ReferenceError)"
+    r"NumberFormatException|InvalidOperationException|FileNotFoundException|NullReferenceException|"
+    r"ArgumentException|ArgumentNullException|ArgumentOutOfRangeException|FormatException|"
+    r"NotSupportedException|IndexOutOfRangeException|IOException|OverflowException|DivideByZeroException|"
+    r"TypeInitializationException|ReferenceError)"
     r"(?=[:\s]|$)"
 )
 VERSION = re.compile(r"(?<![A-Za-z0-9])v?([0-9]{1,4}(?:\.[0-9]{1,5}){0,3}(?:-SNAPSHOT)?)(?![A-Za-z0-9])")

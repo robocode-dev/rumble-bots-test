@@ -180,15 +180,20 @@ def recheck(root: Path, catalog_commit: str, image: str, bot_identity: str | Non
         path = bot["path"]
         verdicts = attempts.get(path, [])
         history = [outcome_of(verdict) for verdict in verdicts]
-        results.append({
+        result = {
             "name": bot["name"],
             "version": bot["version"],
             "platform": bot["platform"],
             "sourceHash": bot["sourceHash"],
             "outcome": history[-1] if history else outcomes.get(path, "reference_check_failed"),
             "attempts": history,
-            **({"startupTrace": verdicts[-1].trace} if history == ["battle_failed", "battle_failed"] else {}),
-        })
+        }
+        if history == ["battle_failed", "battle_failed"]:
+            for attempt in (2, 1):
+                if trace := verdicts[attempt - 1].trace:
+                    result.update(startupTrace=trace, startupTraceAttempt=attempt)
+                    break
+        results.append(result)
     return manifest | {
         "referenceOutcome": reference_outcome, "teamReferenceOutcome": team_reference, "results": results,
     }

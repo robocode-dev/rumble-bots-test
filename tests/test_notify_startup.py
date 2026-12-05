@@ -1,4 +1,5 @@
 import json
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -23,18 +24,18 @@ class NotifyStartupTest(unittest.TestCase):
         self.catalog = {"commit": SOURCE, "bots": [self.entry, self.team]}
         self.result = {"name": "Orbit", "version": "1.0.0", "sourceHash": HASH,
                        "attempts": ["battle_failed", "battle_failed"],
-                       "startupTrace": ["Orbit.py:42", "ValueError"]}
+                       "startupTrace": ["Orbit.py:42", "ValueError"], "startupTraceAttempt": 1}
         self.report = {"sourceCommit": SOURCE, "catalogCommit": "d" * 40, "image": IMAGE,
                        "imageDetails": {"Client": "0.6.0-SNAPSHOT", "Python": "3.14.2"}, "results": [self.result]}
 
     def testRBC052_IntegrationPositive_one_issue_for_the_published_hold_includes_diagnostics_and_history(self):
         previous = (self.report | {"imageDetails": {"Python": "3.14.1"}}, "https://example.invalid/earlier")
         with patch("moderation.notify_startup.api", side_effect=[[], self.catalog, {"number": 123}]) as remote:
-            with patch("moderation.notify_startup.earlier_passes", return_value={("Orbit", "1.0.0"): previous}):
+            with patch("moderation.notify_startup.earlier_passes", return_value=({("Orbit", "1.0.0"): previous}, True)):
                 notify(REPO, self.catalog, self.report, 50, 60)
         payload = remote.call_args.args[2]
         for expected in ("@example-owner", "OrbitVector 2.0.0", "Python 3.14.2", "Python 3.14.1",
-                         "battle_failed", "Orbit.py:42", "--bot 'Orbit 1.0.0'", ARTIFACT):
+                         "battle_failed", "attempt 1", "Orbit.py:42", "--bot 'Orbit 1.0.0'", ARTIFACT):
             self.assertIn(expected, payload["body"])
         self.assertNotIn("@other-owner", payload["body"])
 
@@ -59,7 +60,7 @@ class NotifyStartupTest(unittest.TestCase):
     def testRBC052_IntegrationNegative_recovery_during_history_lookup_blocks_issue_creation(self):
         current = self.catalog | {"bots": [self.entry | {"status": "active"}, self.team]}
         with patch("moderation.notify_startup.api", side_effect=[[], current]) as remote:
-            with patch("moderation.notify_startup.earlier_passes", return_value={}):
+            with patch("moderation.notify_startup.earlier_passes", return_value=({}, True)):
                 notify(REPO, self.catalog, self.report, 50, 60)
         self.assertEqual(remote.call_count, 2)
 
@@ -67,7 +68,7 @@ class NotifyStartupTest(unittest.TestCase):
         catalog = self.catalog | {"commit": "e" * 40}
         current = catalog | {"commit": "f" * 40}
         with patch("moderation.notify_startup.api", side_effect=[[], current, {"number": 123}]) as remote:
-            with patch("moderation.notify_startup.earlier_passes", return_value={}):
+            with patch("moderation.notify_startup.earlier_passes", return_value=({}, True)):
                 notify(REPO, catalog, self.report, 50, 60)
         self.assertEqual(remote.call_count, 3)
         self.assertIn("@example-owner", remote.call_args.args[2]["body"])
@@ -98,7 +99,7 @@ class NotifyStartupTest(unittest.TestCase):
         with patch("moderation.notify_startup.api", side_effect=[runs, *artifacts]):
             with patch("moderation.notify_startup.subprocess.run", side_effect=download):
                 result = earlier_passes(REPO, {("Orbit", "1.0.0")}, 50)
-        self.assertEqual(result, {("Orbit", "1.0.0"): (found, f"https://github.com/{REPO}/actions/runs/47/artifacts/82")})
+        self.assertEqual(result, ({("Orbit", "1.0.0"): (found, f"https://github.com/{REPO}/actions/runs/47/artifacts/82")}, True))
 
     def testRBC052_IntegrationPositive_retained_pass_without_versions_is_linked(self):
         found = {"image": IMAGE, "results": [{"name": "Orbit", "version": "1.0.0", "outcome": "passed"}]}
@@ -110,9 +111,25 @@ class NotifyStartupTest(unittest.TestCase):
         artifacts = {"artifacts": [{"id": 80, "name": "recheck-report-1", "expired": False}]}
         with patch("moderation.notify_startup.api", side_effect=[runs, artifacts]):
             with patch("moderation.notify_startup.subprocess.run", side_effect=download):
-                previous = earlier_passes(REPO, {("Orbit", "1.0.0")}, 50)[("Orbit", "1.0.0")]
-        body = issue(self.entry, self.result, self.report, ARTIFACT, previous, [])["body"]
+                previous, available = earlier_passes(REPO, {("Orbit", "1.0.0")}, 50)
+        self.assertTrue(available)
+        body = issue(self.entry, self.result, self.report, ARTIFACT, previous[("Orbit", "1.0.0")], [])["body"]
         self.assertIn(f"`{IMAGE}` ([runtime versions unavailable](https://github.com/{REPO}/actions/runs/49/artifacts/80))", body)
+
+    def testRBC052_IntegrationPositive_history_lookup_timeout_does_not_prevent_owner_notice(self):
+        timeout = subprocess.TimeoutExpired("gh api", 60)
+        with patch("moderation.notify_startup.api", side_effect=[[], timeout, self.catalog, {"number": 123}]) as remote:
+            notify(REPO, self.catalog, self.report, 50, 60)
+        self.assertEqual(remote.call_count, 4)
+        self.assertIn("lookup for earlier passing image reports is temporarily unavailable", remote.call_args.args[2]["body"])
+        self.assertIn("Orbit.py:42", remote.call_args.args[2]["body"])
+
+    def testRBC052_IntegrationNegative_history_lookup_stops_when_its_time_budget_expires(self):
+        runs = [{"workflow_runs": [{"id": 49}]}]
+        with patch("moderation.notify_startup.monotonic", side_effect=[0, 0, 120]):
+            with patch("moderation.notify_startup.api", return_value=runs) as remote:
+                self.assertEqual(earlier_passes(REPO, {("Orbit", "1.0.0")}, 50), ({}, False))
+        remote.assert_called_once()
 
     def testRBC052_IntegrationNegative_trace_drops_messages_paths_and_unrelated_frames(self):
         stderr = """
@@ -129,3 +146,10 @@ Exception in thread "main" java.lang.IllegalStateException: internal paths
         self.assertNotIn("Orbit.py:101", body)
         self.assertNotIn("@everyone", body)
         self.assertIn("Download the full sanitized trace", body)
+
+    def testRBC052_IntegrationPositive_dotnet_argument_exception_retains_type_and_source_line(self):
+        stderr = """
+INFO: [BOOTER] ERROR: Unhandled exception. System.ArgumentException: private configuration value
+INFO: [BOOTER] ERROR:    at Scout.Main() in /tmp/private/Scout.cs:line 14
+"""
+        self.assertEqual(startup_trace(stderr, {"Scout.cs"}), ("ArgumentException", "Scout.cs:14"))

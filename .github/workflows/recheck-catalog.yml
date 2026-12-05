@@ -19,6 +19,10 @@ on:
         description: Publish startup holds and recoveries in the development catalog
         type: boolean
         default: false
+      test_orbit_hold:
+        description: Test publication with an intentional startup failure for Orbit
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -61,9 +65,15 @@ jobs:
           ACCEPTED_IMAGE_DIGEST: ${{ vars.RUMBLE_RECHECK_ACCEPTED_IMAGE_DIGEST }}
           TEST_PYTHON_ALERT: ${{ inputs.test_python_alert }}
           PUBLISH_AVAILABILITY: ${{ inputs.publish_availability }}
+          TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$TEST_ORBIT_HOLD" == true && ( "$PUBLISH_AVAILABILITY" != true ||
+                "$TEST_PYTHON_ALERT" == true || -n "$IMAGE_DIGEST" || -n "$PREVIOUS_IMAGE_DIGEST" ) ]]; then
+            echo 'The Orbit hold test requires publication enabled, the platform alert test disabled, and both digests blank.' >&2
+            exit 1
+          fi
           if [[ "$TEST_PYTHON_ALERT" == true && "$PUBLISH_AVAILABILITY" == true ]]; then
             echo 'The Python platform alert test cannot publish availability changes.' >&2
             exit 1
@@ -100,6 +110,18 @@ jobs:
           USER 10001:10001
           DOCKERFILE
               echo 'Running the platform alert test with the Python launcher removed.'
+            elif [[ "$TEST_ORBIT_HOLD" == true ]]; then
+              local_tag=rumble-recheck:orbit-hold-test
+              docker build --tag "$local_tag" - <<'DOCKERFILE'
+          FROM rumble-recheck:local
+          USER root
+          RUN mv /opt/rumble-python/bin/python /opt/rumble-python/bin/python-real && \
+              printf '%s\n' '#!/bin/sh' 'case "${1##*/}" in Orbit.py) exit 1 ;; esac' \
+                  'exec /opt/rumble-python/bin/python-real "$@"' > /opt/rumble-python/bin/python && \
+              chmod 755 /opt/rumble-python/bin/python
+          USER 10001:10001
+          DOCKERFILE
+              echo 'Running the availability publication test with an intentional Orbit startup failure.'
             fi
             image=$(docker image inspect "$local_tag" --format '{{.Id}}')
             [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -126,6 +148,10 @@ jobs:
             fi
           else
             status=$?
+            if [[ "$TEST_ORBIT_HOLD" == true ]]; then
+              cat "$diagnostic" >&2
+              exit "$status"
+            fi
             case "$status" in
               3) code=platform_failure_cluster ;;
               4) code=reference_check_failed ;;
@@ -184,6 +210,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ needs.recheck.outputs.publishable_image }}
           PREVIOUS_IMAGE_DIGEST: ${{ inputs.previous_image_digest }}
+          TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
         shell: bash
         run: |
           set -euo pipefail
@@ -200,6 +227,20 @@ jobs:
           candidate="$RUNNER_TEMP/recheck-candidate.json"
           python -m moderation.recheck_catalog --catalog-commit "$revision" --image "$IMAGE" \
             --report "$RUNNER_TEMP/recheck-publication/recheck-report.json" --for-publication "${previous[@]}" > "$candidate"
+          if [[ "$TEST_ORBIT_HOLD" == true ]] && ! jq -es '
+            .[0] as $base | .[1] as $candidate |
+            ([$base.bots[] | select(.status == "active" and (.name == "Orbit" or .name == "OrbitVector"))] | length == 2)
+            and ($candidate == ($base | .bots |= map(
+              if .status == "active" and .name == "Orbit" then
+                . + {status: "inactive", inactiveReason: "startup_failure"}
+              elif .status == "active" and .name == "OrbitVector" then
+                . + {status: "inactive", inactiveReason: "inactive_member"}
+              else . end
+            )))
+          ' bots/index.json "$candidate" > /dev/null; then
+            echo 'The Orbit hold test must change only the active Orbit and its team OrbitVector.' >&2
+            exit 1
+          fi
           if jq -es 'length == 2 and .[0] == .[1]' bots/index.json "$candidate" > /dev/null; then
             echo 'Availability is unchanged.'
             exit 0
@@ -237,6 +278,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MODERATOR_TOKEN: ${{ steps.moderator.outputs.token }}
           PUBLISHER_TOKEN: ${{ steps.publisher.outputs.token }}
+          TEST_ORBIT_HOLD: ${{ inputs.test_orbit_hold }}
         shell: bash
         run: |
           set -euo pipefail
@@ -255,8 +297,12 @@ jobs:
           echo "::add-mask::$auth"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "$head:refs/heads/$branch"
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          title='chore: publish checked Rumble availability'
+          if [[ "$TEST_ORBIT_HOLD" == true ]]; then
+            title="[Test] $title"
+          fi
           number=$(GH_TOKEN="$PUBLISHER_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pulls" --jq .number \
-            -f title='chore: publish checked Rumble availability' -f head="$branch" -f base=main \
+            -f title="$title" -f head="$branch" -f base=main \
             -f body="Generated availability update from [the catalog recheck]($run_url).")
           [[ "$number" =~ ^[0-9]+$ ]]
           reason=$(printf 'Availability recomputed from the complete recheck of %s.' "$GITHUB_SHA" | base64 -w0)

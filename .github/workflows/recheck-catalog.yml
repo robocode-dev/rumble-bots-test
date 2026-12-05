@@ -3,8 +3,6 @@ name: Recheck development bot catalog
 on:
   schedule:
     - cron: '23 3 1 * *'
-    # Temporary retry slots for December 5 (UTC). Remove after the hosted schedule check.
-    - cron: '17,37,57 22 5 12 *'
   workflow_dispatch:
     inputs:
       published_image:

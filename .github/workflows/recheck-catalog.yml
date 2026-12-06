@@ -173,7 +173,11 @@ jobs:
           FROM rumble-recheck:local
           USER root
           RUN mv /opt/rumble-python/bin/python /opt/rumble-python/bin/python-real && \
-              printf '%s\n' '#!/bin/sh' 'case "${1##*/}" in Orbit.py) exit 1 ;; esac' \
+              printf '%s\n' '#!/bin/sh' 'if [ "${1##*/}" = Orbit.py ]; then' \
+                  '  line=1' '  while [ "$line" -le 102 ]; do' \
+                  '    printf "  File \"/fixture/private/Orbit.py\", line %s, in start\n" "$line" >&2' \
+                  '    line=$((line + 1))' '  done' \
+                  '  echo "ValueError: test-secret-marker" >&2' '  exit 1' 'fi' \
                   'exec /opt/rumble-python/bin/python-real "$@"' > /opt/rumble-python/bin/python && \
               chmod 755 /opt/rumble-python/bin/python
           USER 10001:10001

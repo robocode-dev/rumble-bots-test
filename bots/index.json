@@ -119,9 +119,8 @@
         "Flemming N. Larsen"
       ],
       "addedAt": "2026-09-06",
-      "status": "inactive",
-      "teamMembers": [],
-      "inactiveReason": "startup_failure"
+      "status": "active",
+      "teamMembers": []
     },
     {
       "name": "OrbitVector",
@@ -134,12 +133,11 @@
         "Flemming N. Larsen"
       ],
       "addedAt": "2026-09-14",
-      "status": "inactive",
+      "status": "active",
       "teamMembers": [
         "Orbit 1.0.0",
         "Vector 1.0.0"
-      ],
-      "inactiveReason": "inactive_member"
+      ]
     },
     {
       "name": "RamFire",

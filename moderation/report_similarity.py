@@ -50,7 +50,7 @@ def location(revision: str, directory: str, match: dict, side: str) -> str:
     path = match[f"{side.lower()}FileName"].replace("\\", "/").split("/", 1)[1]
     start = match[f"startIn{side}"]["line"]
     end = max(start, match[f"endIn{side}"]["line"])
-    url = f"https://github.com/robocode-dev/rumble-bots/blob/{revision}/{quote(directory + '/' + path)}#L{start}-L{end}"
+    url = f"https://github.com/robocode-dev/rumble-bots-test/blob/{revision}/{quote(directory + '/' + path)}#L{start}-L{end}"
     return f'<a href="{url}">{html.escape(path)}:{start}-{end}</a>'
 
 

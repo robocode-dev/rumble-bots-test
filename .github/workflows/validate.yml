@@ -17,6 +17,36 @@ permissions:
   contents: read
 
 jobs:
+  similarity-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Compare Gorehound with the test Rumble catalog
+        run: |
+          set -euo pipefail
+          base=b165de8bf08fc89057a8fed627d61e81d1374479
+          gorehound=075cfc1109fc6a3a26ca53df50e4fc139a0f9528
+          git fetch --no-tags https://github.com/robocode-dev/rumble-bots.git refs/pull/45/head
+          [[ "$(git rev-parse FETCH_HEAD)" == "$gorehound" ]]
+          export GIT_INDEX_FILE="$RUNNER_TEMP/gorehound-index"
+          git read-tree "$base"
+          git read-tree --prefix=bots/java/Gorehound/ "$gorehound:bots/java/Gorehound"
+          tree=$(git write-tree)
+          head=$(git -c user.name='Rumble fixture' -c user.email='fixture@example.invalid' \
+            commit-tree "$tree" -p "$base" -m 'Stage Gorehound for the JPlag smoke check')
+          unset GIT_INDEX_FILE
+          bash moderation/run_similarity.sh "$base" "$head"
+          grep -F 'with 11 active Java catalog entries' "$GITHUB_STEP_SUMMARY"
+          grep -F 'Retcon 0.2.0 has a longest match of 37 tokens' "$GITHUB_STEP_SUMMARY"
+
   validate:
     runs-on: ubuntu-latest
     env:

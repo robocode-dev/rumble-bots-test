@@ -26,7 +26,7 @@ from scripts.validate_bot import (  # noqa: E402
 )
 from moderation.startup_diagnostics import startup_trace  # noqa: E402
 
-IMAGE = "ghcr.io/robocode-dev/rumble-client@sha256:204ff400b723f201066f2099e102cae238997b3d4b9fffe6895e46a5e663f288"
+IMAGE = "ghcr.io/robocode-dev/rumble-client@sha256:208a54f3fef6320d568f073a0cff56196d29f1f1a5ccb9fb83dd17e910de7c0e"
 STATUS = "bot-moderation"
 RISK_PATTERNS = (
     r"\b(?:subprocess|ctypes|socket|importlib|__import__|eval|exec|compile)\b",
